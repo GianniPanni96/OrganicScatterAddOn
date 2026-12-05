@@ -1,0 +1,24 @@
+schema_version = "1.0.0"
+
+id = "organic_scatter"
+version = "1.2.0"
+name = "Organic Scatter"
+tagline = "Scatter naturale con LOD per camera e placeholder low-poly"
+maintainer = "Organic Scatter"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+tags = ["Object", "Geometry Nodes", "Scene"]
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "/tests/",
+  "/dist/",
+  "/.git/",
+  "/README.md",
+  "*.zip",
+]

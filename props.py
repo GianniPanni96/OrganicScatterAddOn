@@ -1,0 +1,339 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+import bpy
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
+                       FloatVectorProperty, IntProperty, PointerProperty, StringProperty)
+from bpy.types import PropertyGroup
+from math import radians
+
+SOURCE_TYPES = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'}
+
+
+def _upd(self, context):
+    from . import core
+    core.on_prop_update(self.id_data, context)
+
+
+def _poll_surface(self, obj):
+    return obj.type == 'MESH' and not obj.os_layer.is_scatter
+
+
+def _poll_source(self, obj):
+    return obj.type in SOURCE_TYPES and not obj.os_layer.is_scatter
+
+
+def _poll_camera(self, obj):
+    return obj.type == 'CAMERA'
+
+
+def _poll_not_scatter(self, obj):
+    return not obj.os_layer.is_scatter
+
+
+def _bb_translucency_update(layer):
+    from . import billboards
+    for it in layer.items:
+        if it.billboard is not None:
+            billboards.set_translucency(it.billboard, layer.bb_translucency)
+
+
+def _density_preset_items(self, context):
+    from . import presets
+    return presets.density_enum_items()
+
+
+def _density_preset_update(self, context):
+    from . import presets
+    presets.apply_density_preset(self.id_data, self.density_preset)
+
+
+def _new_preset_items(self, context):
+    from . import presets
+    return presets.density_enum_items()
+
+
+DISPLAY_MODES = [
+    ('POINTS', "Punti", "Viewport: solo punti. Massima reattivita', utile per regolare la distribuzione", 'OUTLINER_OB_POINTCLOUD', 0),
+    ('PROXY', "Placeholder", "Viewport: tutti gli oggetti come placeholder a pochissimi poligoni", 'MESH_CUBE', 1),
+    ('HYBRID', "Ibrido", "Viewport: LOD reali vicino alla camera, placeholder oltre il raggio ibrido", 'MOD_DECIM', 2),
+    ('LOD', "LOD (render)", "Viewport identica al render: LOD in base alla distanza dalla camera", 'RESTRICT_RENDER_OFF', 3),
+]
+
+
+# ==========================================================================
+# Oggetto da scatterare
+# ==========================================================================
+
+class OS_Item(PropertyGroup):
+    obj: PointerProperty(name="Oggetto", type=bpy.types.Object, poll=_poll_source, update=_upd,
+                         description="Oggetto sorgente da distribuire (LOD0)")
+    enabled: BoolProperty(name="Attivo", default=True, update=_upd,
+                          description="Includi questo oggetto nella distribuzione")
+    from_collection: BoolProperty(default=False, options={'HIDDEN'})
+    weight: FloatProperty(name="Frequenza", default=1.0, min=0.0, soft_max=10.0, update=_upd,
+                          description="Peso relativo: quanto spesso compare questo oggetto rispetto agli altri")
+
+    scale_min: FloatProperty(name="Min", default=0.8, min=0.001, soft_max=10.0, update=_upd,
+                             description="Scala minima")
+    scale_max: FloatProperty(name="Max", default=1.2, min=0.001, soft_max=10.0, update=_upd,
+                             description="Scala massima")
+    scale_jitter: FloatProperty(name="Variazione assi", default=0.05, min=0.0, max=0.9, subtype='FACTOR', update=_upd,
+                                description="Variazione non uniforme della scala sui singoli assi (forme meno ripetitive)")
+
+    align_normal: FloatProperty(name="Segui normale", default=0.0, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                                description="0 = verticale (alberi, cresce verso l'alto)  1 = perpendicolare alla superficie (rocce, muschio)")
+    rot_z: FloatProperty(name="Rotazione Z", default=radians(360), min=0.0, max=radians(360), subtype='ANGLE', update=_upd,
+                         description="Ampiezza della rotazione casuale attorno all'asse verticale dell'oggetto")
+    tilt: FloatProperty(name="Inclinazione", default=radians(4), min=0.0, max=radians(180), subtype='ANGLE', update=_upd,
+                        description="Inclinazione casuale massima su X/Y (piante storte, sassi rovesciati)")
+    sink: FloatProperty(name="Affondamento", default=0.0, soft_min=-2.0, soft_max=2.0, unit='LENGTH', update=_upd,
+                        description="Spostamento lungo l'asse Z locale (in unita' dell'oggetto, scala inclusa). Negativo = interrato")
+
+    lod1: PointerProperty(name="LOD1", type=bpy.types.Object, poll=_poll_source, update=_upd)
+    lod2: PointerProperty(name="LOD2", type=bpy.types.Object, poll=_poll_source, update=_upd)
+    lod3: PointerProperty(name="LOD3", type=bpy.types.Object, poll=_poll_source, update=_upd)
+    proxy: PointerProperty(name="Placeholder", type=bpy.types.Object, poll=_poll_source, update=_upd,
+                           description="Mesh a pochissimi poligoni usata in viewport. Vuoto = bounding box automatico")
+    billboard: PointerProperty(name="Billboard", type=bpy.types.Object, poll=_poll_source, update=_upd,
+                               description="Piano con le viste renderizzate (generato con 'Genera billboard')")
+    use_billboard: BoolProperty(name="Usa billboard", default=True, update=_upd,
+                                description="Usa il billboard di questo oggetto come ultimo LOD, oltre la distanza billboard")
+
+
+# ==========================================================================
+# Layer di scatter (vive sull'oggetto scatter)
+# ==========================================================================
+
+class OS_Layer(PropertyGroup):
+    is_scatter: BoolProperty(default=False, options={'HIDDEN'})
+    dirty: BoolProperty(default=False, options={'HIDDEN'})
+    frozen: BoolProperty(default=False, options={'HIDDEN'})
+    anchored: BoolProperty(default=False, options={'HIDDEN'})
+    follow_surface: BoolProperty(
+        name="Segui superficie animata", default=True, update=_upd,
+        description="Con la distribuzione congelata, i punti restano agganciati alla superficie e ne seguono le "
+                    "deformazioni animate (displacement, shape key, armature, onde...) senza ridistribuire")
+
+    surface: PointerProperty(name="Superficie", type=bpy.types.Object, poll=_poll_surface, update=_upd,
+                             description="Oggetto mesh su cui distribuire")
+    source_collection: PointerProperty(name="Collezione", type=bpy.types.Collection,
+                                       description="Collezione con gli oggetti da distribuire (usa 'Sincronizza' dopo averla cambiata)")
+    items: CollectionProperty(type=OS_Item)
+    item_index: IntProperty(default=0)
+
+    # ---------------- distribuzione
+    density_preset: EnumProperty(name="Pattern", items=_density_preset_items, update=_density_preset_update,
+                                 description="Mappa di densita' che simula una distribuzione naturale")
+    method: EnumProperty(name="Metodo", update=_upd, default='POISSON', items=[
+        ('POISSON', "Naturale", "Poisson disk: distanza minima garantita, nessuna sovrapposizione (consigliato)", 'STICKY_UVS_DISABLE', 0),
+        ('RANDOM', "Casuale", "Puramente casuale: possibili sovrapposizioni, piu' veloce", 'STICKY_UVS_VERT', 1),
+    ])
+    density: FloatProperty(name="Densita'", default=1.0, min=0.0, soft_max=200.0, precision=3, update=_upd,
+                           description="Numero massimo di oggetti per metro quadro (prima delle maschere)")
+    min_distance: FloatProperty(name="Distanza minima", default=0.6, min=0.0, soft_max=20.0, unit='LENGTH', update=_upd,
+                                description="Spazio minimo tra due oggetti (metodo Naturale)")
+    seed: IntProperty(name="Seed", default=0, min=0, update=_upd, description="Variante casuale della distribuzione")
+    use_limit: BoolProperty(name="Limite di sicurezza", default=True, update=_upd,
+                            description="Riduce automaticamente la densita' se si superano le istanze massime")
+    max_instances: IntProperty(name="Max istanze", default=300000, min=100, soft_max=5000000, update=_upd,
+                               description="Numero massimo di punti generati (prima delle maschere)")
+    scale_by_density: FloatProperty(name="Piu' piccoli ai margini", default=0.3, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                                    description="Gli oggetti nelle zone a bassa densita' (bordi delle macchie) diventano piu' piccoli, come la vegetazione giovane ai margini")
+
+    # ---- maschera rumore
+    show_noise: BoolProperty(default=True)
+    noise_use: BoolProperty(name="Macchie (rumore)", default=False, update=_upd)
+    noise_strength: FloatProperty(name="Intensita'", default=1.0, min=0.0, max=1.0, subtype='FACTOR', update=_upd)
+    noise_size: FloatProperty(name="Dimensione macchie", default=8.0, min=0.05, soft_max=200.0, unit='LENGTH', update=_upd,
+                              description="Dimensione tipica delle macchie")
+    noise_coverage: FloatProperty(name="Copertura", default=0.5, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                                  description="Percentuale di superficie coperta dalle macchie")
+    noise_softness: FloatProperty(name="Morbidezza bordi", default=0.5, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                                  description="0 = bordi netti  1 = transizione graduale")
+    noise_detail: FloatProperty(name="Dettaglio", default=3.0, min=0.0, max=10.0, update=_upd,
+                                description="Frastagliatura dei bordi")
+    noise_invert: BoolProperty(name="Inverti", default=False, update=_upd)
+
+    # ---- maschera ammassi (voronoi)
+    show_clump: BoolProperty(default=True)
+    clump_use: BoolProperty(name="Ammassi", default=False, update=_upd)
+    clump_strength: FloatProperty(name="Intensita'", default=1.0, min=0.0, max=1.0, subtype='FACTOR', update=_upd)
+    clump_shape: EnumProperty(name="Forma", update=_upd, items=[
+        ('BLOB', "Nuclei", "Gruppi compatti attorno a un centro (boschetti, colonie)", 'MESH_CIRCLE', 0),
+        ('RING', "Anelli", "Distribuzione ad anello (cerchi delle streghe, crescita centrifuga)", 'MESH_TORUS', 1),
+    ])
+    clump_cell: FloatProperty(name="Distanza tra ammassi", default=20.0, min=0.1, soft_max=500.0, unit='LENGTH', update=_upd,
+                              description="Distanza media tra i centri degli ammassi")
+    clump_radius: FloatProperty(name="Raggio ammasso", default=7.0, min=0.05, soft_max=200.0, unit='LENGTH', update=_upd,
+                                description="Raggio di un ammasso (o dell'anello)")
+    clump_ring_width: FloatProperty(name="Spessore anello", default=1.5, min=0.05, soft_max=50.0, unit='LENGTH', update=_upd)
+    clump_softness: FloatProperty(name="Morbidezza", default=0.6, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                                  description="Diradamento graduale verso il bordo dell'ammasso")
+    clump_fill: FloatProperty(name="Ammassi attivi", default=0.8, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                              description="Percentuale di celle che contengono un ammasso")
+    clump_irregularity: FloatProperty(name="Irregolarita'", default=0.5, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                                      description="Deforma i contorni degli ammassi per renderli organici")
+    clump_invert: BoolProperty(name="Radure", default=False, update=_upd,
+                               description="Inverti: gli ammassi diventano radure vuote")
+
+    # ---- maschera pendenza
+    show_slope: BoolProperty(default=True)
+    slope_use: BoolProperty(name="Pendenza", default=False, update=_upd)
+    slope_strength: FloatProperty(name="Intensita'", default=1.0, min=0.0, max=1.0, subtype='FACTOR', update=_upd)
+    slope_min: FloatProperty(name="Min", default=0.0, min=0.0, max=radians(180), subtype='ANGLE', update=_upd,
+                             description="Pendenza minima (0 = piano)")
+    slope_max: FloatProperty(name="Max", default=radians(35), min=0.0, max=radians(180), subtype='ANGLE', update=_upd,
+                             description="Pendenza massima (90 = parete verticale)")
+    slope_falloff: FloatProperty(name="Sfumatura", default=radians(8), min=0.0, max=radians(60), subtype='ANGLE', update=_upd)
+
+    # ---- maschera altitudine
+    show_alt: BoolProperty(default=True)
+    alt_use: BoolProperty(name="Altitudine", default=False, update=_upd)
+    alt_strength: FloatProperty(name="Intensita'", default=1.0, min=0.0, max=1.0, subtype='FACTOR', update=_upd)
+    alt_relative: BoolProperty(name="Relativa alla superficie", default=True, update=_upd,
+                               description="Valori 0-1 riferiti al punto piu' basso e piu' alto della superficie")
+    alt_min_rel: FloatProperty(name="Min", default=0.0, min=0.0, max=1.0, subtype='FACTOR', update=_upd)
+    alt_max_rel: FloatProperty(name="Max", default=0.7, min=0.0, max=1.0, subtype='FACTOR', update=_upd)
+    alt_falloff_rel: FloatProperty(name="Sfumatura", default=0.1, min=0.0, max=1.0, subtype='FACTOR', update=_upd)
+    alt_min: FloatProperty(name="Min", default=0.0, unit='LENGTH', update=_upd)
+    alt_max: FloatProperty(name="Max", default=50.0, unit='LENGTH', update=_upd)
+    alt_falloff: FloatProperty(name="Sfumatura", default=5.0, min=0.0, unit='LENGTH', update=_upd)
+
+    # ---- maschera dipinta (vertex group / attributo)
+    show_attr: BoolProperty(default=True)
+    attr_use: BoolProperty(name="Maschera dipinta", default=False, update=_upd)
+    attr_strength: FloatProperty(name="Intensita'", default=1.0, min=0.0, max=1.0, subtype='FACTOR', update=_upd)
+    attr_name: StringProperty(name="Gruppo/attributo", default="", update=_upd,
+                              description="Vertex group o attributo float della superficie (0-1)")
+    attr_invert: BoolProperty(name="Inverti", default=False, update=_upd)
+
+    # ---- maschera prossimita'
+    show_prox: BoolProperty(default=True)
+    prox_use: BoolProperty(name="Prossimita'", default=False, update=_upd)
+    prox_strength: FloatProperty(name="Intensita'", default=1.0, min=0.0, max=1.0, subtype='FACTOR', update=_upd)
+    prox_object: PointerProperty(name="Oggetto", type=bpy.types.Object, poll=_poll_not_scatter, update=_upd,
+                                 description="Mesh o curva di riferimento (fiume, sentiero, edificio...)")
+    prox_collection: PointerProperty(name="Collezione", type=bpy.types.Collection, update=_upd,
+                                     description="In alternativa/aggiunta: tutti gli oggetti di una collezione")
+    prox_mode: EnumProperty(name="Modalita'", update=_upd, items=[
+        ('ATTRACT', "Attrai", "Piu' oggetti vicino al riferimento (vegetazione ripariale)", 'FORCE_FORCE', 0),
+        ('REPEL', "Respingi", "Nessun oggetto vicino al riferimento (sentieri, edifici)", 'FORCE_CHARGE', 1),
+    ])
+    prox_distance: FloatProperty(name="Distanza", default=2.0, min=0.0, soft_max=100.0, unit='LENGTH', update=_upd)
+    prox_falloff: FloatProperty(name="Sfumatura", default=6.0, min=0.0, soft_max=100.0, unit='LENGTH', update=_upd)
+
+    # ---------------- anteprima densita'
+    preview_density: BoolProperty(name="Anteprima densita'", default=False, update=_upd,
+                                  description="Mostra la mappa di densita' colorata sulla superficie invece degli oggetti")
+    preview_subdiv: IntProperty(name="Risoluzione anteprima", default=2, min=0, max=6, update=_upd,
+                                description="Suddivisioni della superficie per l'anteprima (alto = piu' dettaglio, piu' lento)")
+
+    # ---------------- LOD
+    lod_count: IntProperty(name="Livelli LOD", default=2, min=0, max=3, update=_upd,
+                           description="Numero di livelli di dettaglio oltre all'originale")
+    lod_method: EnumProperty(name="Algoritmo", default='COLLAPSE', items=[
+        ('COLLAPSE', "Collapse", "Edge collapse (organico: piante, rocce)", 'MOD_DECIM', 0),
+        ('PLANAR_COLLAPSE', "Planare + Collapse", "Dissolve le zone piatte poi collassa (hard surface, edifici)", 'MOD_TRIANGULATE', 1),
+        ('UNSUBDIV', "Un-subdivide", "Inverte le suddivisioni (mesh a quad regolari)", 'MOD_SUBSURF', 2),
+    ], description="Algoritmo di decimazione per generare i LOD")
+    lod_ratio1: FloatProperty(name="LOD1", default=40.0, min=0.1, max=100.0, subtype='PERCENTAGE', update=_upd,
+                              description="Percentuale di poligoni mantenuti")
+    lod_ratio2: FloatProperty(name="LOD2", default=12.0, min=0.1, max=100.0, subtype='PERCENTAGE', update=_upd)
+    lod_ratio3: FloatProperty(name="LOD3", default=3.0, min=0.1, max=100.0, subtype='PERCENTAGE', update=_upd)
+    lod_dist1: FloatProperty(name="Da", default=20.0, min=0.0, unit='LENGTH', update=_upd,
+                             description="Distanza dalla camera oltre la quale si usa questo LOD")
+    lod_dist2: FloatProperty(name="Da", default=50.0, min=0.0, unit='LENGTH', update=_upd)
+    lod_dist3: FloatProperty(name="Da", default=120.0, min=0.0, unit='LENGTH', update=_upd)
+    lod_dither: FloatProperty(name="Transizione morbida", default=0.15, min=0.0, max=0.6, subtype='FACTOR', update=_upd,
+                              description="Sfuma casualmente le soglie dei LOD per evitare linee di stacco visibili")
+    proxy_type: EnumProperty(name="Placeholder", default='HULL', items=[
+        ('HULL', "Involucro", "Inviluppo convesso semplificato: sagoma fedele con pochi poligoni", 'MESH_ICOSPHERE', 0),
+        ('BOX', "Scatola", "Bounding box (12 triangoli)", 'MESH_CUBE', 1),
+        ('CROSS', "Croce", "Due piani incrociati: ideale per erba e piante (4 triangoli)", 'MESH_PLANE', 2),
+    ])
+    proxy_faces: IntProperty(name="Facce max", default=32, min=8, max=500,
+                             description="Numero massimo di facce dell'involucro")
+    proxy_display: EnumProperty(name="Visualizzazione", default='SOLID', items=[
+        ('SOLID', "Solido", "", 'SHADING_SOLID', 0),
+        ('WIRE', "Wireframe", "", 'SHADING_WIRE', 1),
+    ])
+
+    # ---------------- billboard
+    use_billboards: BoolProperty(name="Billboard come ultimo LOD", default=True, update=_upd,
+                                 description="Oltre la distanza billboard, gli oggetti che hanno un billboard "
+                                             "vengono sostituiti da un piano renderizzato rivolto alla camera")
+    bb_distance: FloatProperty(name="Da", default=200.0, min=0.0, unit='LENGTH', update=_upd,
+                               description="Distanza dalla camera oltre la quale si usa il billboard")
+    bb_views: IntProperty(name="Viste", default=8, min=1, max=32,
+                          description="Angolazioni renderizzate attorno all'oggetto: ogni istanza mostra la vista "
+                                      "corrispondente alla sua rotazione rispetto alla camera (1 = billboard classico)")
+    bb_resolution: IntProperty(name="Risoluzione", default=512, min=64, max=4096,
+                               description="Pixel sul lato maggiore di ciascuna vista")
+    bb_samples: IntProperty(name="Campioni", default=48, min=1, max=4096,
+                            description="Campioni Cycles per ogni render")
+    bb_translucency: FloatProperty(name="Traslucenza", default=0.6, min=0.0, max=1.0, subtype='FACTOR',
+                                   update=lambda self, ctx: _bb_translucency_update(self),
+                                   description="Quanta luce attraversa il billboard (fogliame controluce)")
+
+    # ---------------- camera
+    camera: PointerProperty(name="Camera", type=bpy.types.Object, poll=_poll_camera, update=_upd,
+                            description="Camera di riferimento per i LOD. Vuoto = camera attiva della scena")
+    use_far_cull: BoolProperty(name="Elimina oltre distanza", default=False, update=_upd)
+    far_distance: FloatProperty(name="Distanza max", default=400.0, min=0.0, unit='LENGTH', update=_upd)
+    frustum_cull: BoolProperty(name="Frustum culling", default=False, update=_upd,
+                               description="Elimina gli oggetti fuori dall'inquadratura (render)")
+    frustum_viewport: BoolProperty(name="Anche in viewport", default=False, update=_upd)
+    frustum_margin: FloatProperty(name="Margine inquadratura", default=0.1, min=0.0, max=2.0, subtype='FACTOR', update=_upd,
+                                  description="Allarga il cono della camera (per oggetti grandi o motion blur)")
+    frustum_pad: FloatProperty(name="Ingombro oggetti", default=3.0, min=0.0, unit='LENGTH', update=_upd,
+                               description="Raggio tipico degli oggetti: evita di tagliare chiome che entrano in camera")
+    near_keep: FloatProperty(name="Mantieni vicino", default=10.0, min=0.0, unit='LENGTH', update=_upd,
+                             description="Gli oggetti entro questa distanza restano sempre (ombre e riflessi)")
+
+    # ---------------- viewport
+    display_mode: EnumProperty(name="Viewport", items=DISPLAY_MODES, default='HYBRID', update=_upd)
+    hybrid_range: FloatProperty(name="Raggio ibrido", default=25.0, min=0.0, unit='LENGTH', update=_upd,
+                                description="Entro questa distanza dalla camera la viewport mostra i LOD reali")
+    viewport_pct: FloatProperty(name="Visibili in viewport", default=100.0, min=0.0, max=100.0, subtype='PERCENTAGE', update=_upd,
+                                description="Percentuale di oggetti mostrati in viewport (il render li usa tutti)")
+
+    # ---------------- UI
+    ui_item_tab: EnumProperty(items=[('TRANSFORM', "Trasformazioni", ""), ('LOD', "LOD", "")], default='TRANSFORM')
+
+
+class OS_LayerRef(PropertyGroup):
+    obj: PointerProperty(type=bpy.types.Object)
+
+
+class OS_Settings(PropertyGroup):
+    layer_refs: CollectionProperty(type=OS_LayerRef)
+    layer_index: IntProperty(default=0)
+    auto_update: BoolProperty(name="Aggiornamento live", default=True,
+                              description="Aggiorna lo scatter a ogni modifica. Disattiva su scene pesanti e usa 'Aggiorna'")
+    # creazione guidata
+    new_surface: PointerProperty(name="Superficie", type=bpy.types.Object, poll=_poll_surface,
+                                 description="Oggetto su cui distribuire")
+    new_collection: PointerProperty(name="Collezione", type=bpy.types.Collection,
+                                    description="Collezione con gli oggetti da distribuire")
+    new_preset: EnumProperty(name="Pattern", items=_new_preset_items)
+    new_gen_lods: BoolProperty(name="Genera subito LOD e placeholder", default=True)
+    new_hide_source: BoolProperty(name="Nascondi collezione sorgente", default=True,
+                                  description="Esclude la collezione sorgente dal view layer (gli originali non si vedono nella scena)")
+    new_density: FloatProperty(name="Densita'", default=1.0, min=0.0, soft_max=200.0, precision=3,
+                               description="Oggetti per metro quadro")
+
+
+classes = (OS_Item, OS_Layer, OS_LayerRef, OS_Settings)
+
+
+def register():
+    for c in classes:
+        bpy.utils.register_class(c)
+    bpy.types.Object.os_layer = PointerProperty(type=OS_Layer)
+    bpy.types.Scene.os_settings = PointerProperty(type=OS_Settings)
+
+
+def unregister():
+    del bpy.types.Scene.os_settings
+    del bpy.types.Object.os_layer
+    for c in reversed(classes):
+        bpy.utils.unregister_class(c)

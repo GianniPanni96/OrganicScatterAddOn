@@ -175,13 +175,23 @@ class OS_PT_main(_Base, Panel):
         L = obj.os_layer
         box = lay.box()
         col = box.column(align=True)
-        r = col.row(align=True)
-        if L.surface is not None:
-            r.label(text=L.surface.name, icon='MESH_GRID')
-            r.operator("oscatter.select", text="", icon='RESTRICT_SELECT_OFF', emboss=False).what = 'SURFACE'
-        else:
-            r.alert = True
+        sc = col.column(align=True)
+        sc.enabled = not L.frozen
+        sc.row(align=True).prop(L, "surface_mode", expand=True)
+        r = sc.row(align=True)
+        surfs = core.surface_objects(L)
+        r.alert = not surfs
+        if L.surface_mode == 'OBJECT':
             r.prop(L, "surface", text="")
+        else:
+            r.prop(L, "surface_collection", text="")
+        r.operator("oscatter.select", text="", icon='RESTRICT_SELECT_OFF').what = 'SURFACE'
+        r.operator("oscatter.surface_from_selected", text="", icon='EYEDROPPER')
+        if L.surface_mode == 'COLLECTION' and L.surface_collection is not None:
+            sc.label(text="%d oggetti mesh come un'unica superficie" % len(surfs), icon='MESH_GRID')
+        if L.frozen:
+            col.label(text="Sblocca per cambiare superficie", icon='FREEZE')
+        col.separator()
         cam = core.active_camera(L, context.scene)
         r = col.row(align=True)
         if cam is not None:
@@ -261,6 +271,9 @@ class OS_PT_items(_Sub, Panel):
         col.prop(it, "rot_z")
         col.prop(it, "tilt")
         col.prop(it, "sink")
+        r = col.row()
+        r.active = L.wind_use
+        r.prop(it, "wind_response", slider=True)
         col.separator()
         col.operator("oscatter.item_copy_to_all", text="Copia su tutti gli oggetti", icon='COPYDOWN')
 
@@ -394,14 +407,21 @@ class OS_PT_masks(_Sub, Panel):
                 sub.prop(L, "alt_min", text="Quota min")
                 sub.prop(L, "alt_max", text="Max")
                 c.prop(L, "alt_falloff")
-            _, z0, z1 = core.surface_stats(L.surface)
+            _, z0, z1 = core.layer_surface_stats(L)
             c.label(text="Superficie: da %.1f a %.1f m" % (z0, z1), icon='INFO')
 
         def attr(c):
-            if L.surface is not None:
-                c.prop_search(L, "attr_name", L.surface, "vertex_groups", text="Gruppo")
+            surfs = core.surface_objects(L)
+            if surfs:
+                c.prop_search(L, "attr_name", surfs[0], "vertex_groups", text="Gruppo")
             else:
                 c.prop(L, "attr_name")
+            if len(surfs) > 1:
+                missing = [s.name for s in surfs if L.attr_name and s.vertex_groups.get(L.attr_name) is None]
+                if missing:
+                    r = c.row()
+                    r.alert = True
+                    r.label(text="Gruppo assente su %d oggetti: li' niente scatter" % len(missing), icon='ERROR')
             c.prop(L, "attr_invert")
             c.operator("oscatter.paint_mask", text="Dipingi maschera", icon='BRUSH_DATA')
 
@@ -439,6 +459,7 @@ class OS_PT_lod(_Sub, Panel):
         r = col.row(align=True)
         r.prop(L, "lod_count")
         col.prop(L, "lod_method", text="")
+        col.prop(L, "lod_foliage")
 
         box = col.box()
         t = box.column(align=True)
@@ -473,6 +494,7 @@ class OS_PT_lod(_Sub, Panel):
             r = t.row()
             r.alert = True
             r.label(text="Billboard prima dell'ultimo LOD", icon='ERROR')
+        box.label(text="Modifica le distanze (drag o frecce): il frustum delle zone LOD appare in viewport", icon='INFO')
 
         col.separator()
         col.label(text="Placeholder (viewport)")
@@ -526,6 +548,13 @@ class OS_PT_lod(_Sub, Panel):
             r = c.row(align=True)
             r.prop(it, "billboard", text="Billboard")
             r.prop(it, "use_billboard", text="", icon='HIDE_OFF' if it.use_billboard else 'HIDE_ON')
+            if it.billboard is not None:
+                bc = box.column()
+                bc.active = it.use_billboard and L.use_billboards
+                bc.prop(it, "billboard_only")
+                bc.prop(it, "bb_up", slider=True)
+                wrap(bc, context, "Il piano del billboard deve avere la faccia verso -Y e l'alto verso +Z "
+                                  "(rotazione e scala dell'oggetto vengono rispettate).", 'INFO')
 
 
 class OS_PT_camera(_Sub, Panel):
@@ -557,6 +586,22 @@ class OS_PT_camera(_Sub, Panel):
         if L.frustum_cull and cam is not None and cam.data.type == 'ORTHO':
             sub.label(text="Camera ortografica: frustum non supportato", icon='ERROR')
         col.separator()
+        col.prop(L, "backface_cull")
+        sub = col.column()
+        sub.active = L.backface_cull
+        sub.prop(L, "backface_tolerance")
+        col.separator()
+        col.prop(L, "occlusion_cull")
+        sub = col.column()
+        sub.active = L.occlusion_cull
+        sub.prop(L, "occlusion_margin")
+        sub.prop(L, "occlusion_surface")
+        sub.prop(L, "occlusion_collection")
+        sub.prop(L, "near_keep", text="Mantieni entro")
+        sub.prop(L, "occlusion_viewport")
+        if L.occlusion_cull and not L.occlusion_surface and L.occlusion_collection is None:
+            sub.label(text="Nessun ostacolo: niente da nascondere", icon='INFO')
+        col.separator()
         col.prop(L, "use_far_cull", text="Limite distanza")
         sub = col.column()
         sub.active = L.use_far_cull
@@ -581,6 +626,7 @@ class OS_PT_viewport(_Sub, Panel):
         g.prop_enum(L, "display_mode", 'PROXY')
         g.prop_enum(L, "display_mode", 'HYBRID')
         g.prop_enum(L, "display_mode", 'LOD')
+        g.prop_enum(L, "display_mode", 'LINES')
         wrap(col, context, MODE_DESC[L.display_mode])
         if L.display_mode == 'HYBRID':
             col.prop(L, "hybrid_range")
@@ -601,8 +647,40 @@ class OS_PT_viewport(_Sub, Panel):
                            "terreno deformato nel tempo.", 'INFO')
 
 
+class OS_PT_wind(_Sub, Panel):
+    bl_label = "Vento"
+    bl_idname = "OS_PT_wind"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw_header(self, context):
+        self.layout.prop(core.active_layer(context).os_layer, "wind_use", text="", icon='FORCE_WIND')
+
+    def draw(self, context):
+        lay = self.layout
+        L = core.active_layer(context).os_layer
+        lay.prop(L, "wind_preset", text="Preset")
+        col = lay.column()
+        col.use_property_split = True
+        col.use_property_decorate = False
+        col.active = L.wind_use
+        col.prop(L, "wind_direction")
+        col.prop(L, "wind_strength")
+        col.prop(L, "wind_lean", slider=True)
+        col.separator()
+        col.prop(L, "wind_frequency")
+        col.prop(L, "wind_wavelength")
+        col.prop(L, "wind_gust", slider=True)
+        col.prop(L, "wind_turbulence", slider=True)
+        col.prop(L, "wind_variation", slider=True)
+        r = lay.row()
+        r.scale_y = 1.3
+        r.prop_enum(L, "display_mode", 'LINES', text="Anteprima con linee vento")
+        wrap(lay, context, "Avvia la riproduzione dell'animazione per vedere il movimento. La 'Risposta al vento' "
+                           "di ogni oggetto (pannello Oggetti) lo rende piu' rigido o piu' flessibile.", 'INFO')
+
+
 classes = (OS_UL_layers, OS_UL_items, OS_MT_transform_presets, OS_PT_main, OS_PT_items,
-           OS_PT_distribution, OS_PT_masks, OS_PT_lod, OS_PT_camera, OS_PT_viewport)
+           OS_PT_distribution, OS_PT_masks, OS_PT_lod, OS_PT_camera, OS_PT_wind, OS_PT_viewport)
 
 
 def register():

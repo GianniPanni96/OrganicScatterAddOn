@@ -36,6 +36,9 @@ class OS_OT_layer_add(Operator):
         act = context.active_object
         if act is not None and act.type == 'MESH' and not core.is_layer(act):
             S.new_surface = act
+        if len(_selected_surface_meshes(context)) >= 2:
+            S.new_surface_mode = 'COLLECTION'
+            S.new_surface_collection = None
         col = context.collection
         if col is not None and col != context.scene.collection and len(col.all_objects) and S.new_surface not in col.all_objects[:]:
             S.new_collection = col
@@ -54,7 +57,14 @@ class OS_OT_layer_add(Operator):
         lay = self.layout
         col = lay.column()
         col.label(text="1. Superficie su cui distribuire", icon='MESH_GRID')
-        col.prop(S, "new_surface", text="")
+        col.row().prop(S, "new_surface_mode", expand=True)
+        if S.new_surface_mode == 'OBJECT':
+            col.prop(S, "new_surface", text="")
+        else:
+            col.prop(S, "new_surface_collection", text="")
+            if S.new_surface_collection is None:
+                n = len(_selected_surface_meshes(context))
+                col.label(text="Vuoto = usa i %d oggetti mesh selezionati" % n, icon='INFO')
         col.separator()
         col.label(text="2. Collezione di oggetti da distribuire", icon='OUTLINER_COLLECTION')
         col.prop(S, "new_collection", text="")
@@ -71,13 +81,22 @@ class OS_OT_layer_add(Operator):
 
     def execute(self, context):
         S = context.scene.os_settings
-        if S.new_surface is None:
+        surf_coll = None
+        if S.new_surface_mode == 'COLLECTION':
+            surf_coll = S.new_surface_collection
+            if surf_coll is None:
+                objs = _selected_surface_meshes(context)
+                if not objs:
+                    self.report({'ERROR'}, "Scegli una collezione superficie o seleziona gli oggetti mesh")
+                    return {'CANCELLED'}
+                surf_coll = core.surface_collection_from(objs, "OS Superficie - %s" % objs[0].name)
+        elif S.new_surface is None:
             self.report({'ERROR'}, "Scegli una superficie")
             return {'CANCELLED'}
         if S.new_collection is None:
             self.report({'ERROR'}, "Scegli una collezione di oggetti")
             return {'CANCELLED'}
-        obj = core.create_layer(context, S.new_surface, S.new_collection)
+        obj = core.create_layer(context, S.new_surface, S.new_collection, surface_collection=surf_coll)
         L = obj.os_layer
         with core.suspended():
             L.density = S.new_density
@@ -86,7 +105,8 @@ class OS_OT_layer_add(Operator):
             _generate(context, obj, list(L.items), self)
         if S.new_hide_source and S.new_collection != context.scene.collection:
             lc = core.find_layer_collection(context.view_layer.layer_collection, S.new_collection)
-            if lc is not None and S.new_surface not in S.new_collection.all_objects[:]:
+            sources = set(S.new_collection.all_objects[:])
+            if lc is not None and not any(s in sources for s in core.surface_objects(L)):
                 lc.exclude = True
         core.update_layer(obj, context.scene, force=True)
         self.report({'INFO'}, "Creato %s con %d oggetti" % (obj.name, len(L.items)))
@@ -156,15 +176,54 @@ class OS_OT_select(_LayerOp, Operator):
 
     def execute(self, context):
         obj = _layer(context)
-        target = {'LAYER': obj, 'SURFACE': obj.os_layer.surface,
-                  'CAMERA': core.active_camera(obj.os_layer, context.scene)}[self.what]
-        if target is None or target.name not in context.view_layer.objects:
+        if self.what == 'SURFACE':
+            targets = core.surface_objects(obj.os_layer)
+        else:
+            t = obj if self.what == 'LAYER' else core.active_camera(obj.os_layer, context.scene)
+            targets = [t] if t is not None else []
+        targets = [t for t in targets if t.name in context.view_layer.objects]
+        if not targets:
             self.report({'WARNING'}, "Oggetto non disponibile nel view layer")
             return {'CANCELLED'}
         for o in context.selected_objects:
             o.select_set(False)
-        target.select_set(True)
-        context.view_layer.objects.active = target
+        for t in targets:
+            t.select_set(True)
+        context.view_layer.objects.active = targets[0]
+        return {'FINISHED'}
+
+
+def _selected_surface_meshes(context):
+    return [o for o in context.selected_objects
+            if o.type == 'MESH' and not core.is_layer(o) and not o.get("os_generated")]
+
+
+class OS_OT_surface_from_selected(_LayerOp, Operator):
+    bl_idname = "oscatter.surface_from_selected"
+    bl_label = "Usa selezionati come superficie"
+    bl_description = ("Un oggetto selezionato: diventa la superficie. Piu' oggetti: vengono raccolti in una "
+                      "collezione superficie (restano nelle loro collezioni) e trattati come un'unica superficie")
+
+    def execute(self, context):
+        obj = _layer(context)
+        L = obj.os_layer
+        if L.frozen:
+            self.report({'WARNING'}, "Sblocca la distribuzione per cambiare superficie")
+            return {'CANCELLED'}
+        sources = {it.obj for it in L.items}
+        objs = [o for o in _selected_surface_meshes(context) if o not in sources]
+        if not objs:
+            self.report({'ERROR'}, "Seleziona uno o piu' oggetti mesh (non gli oggetti da distribuire)")
+            return {'CANCELLED'}
+        with core.suspended():
+            if len(objs) == 1:
+                L.surface_mode = 'OBJECT'
+                L.surface = objs[0]
+            else:
+                L.surface_collection = core.surface_collection_from(objs, "OS Superficie - %s" % obj.name)
+                L.surface_mode = 'COLLECTION'
+        core.update_layer(obj, context.scene, force=True)
+        self.report({'INFO'}, "Superficie: %s" % (objs[0].name if len(objs) == 1 else "%d oggetti" % len(objs)))
         return {'FINISHED'}
 
 
@@ -197,7 +256,8 @@ class OS_OT_item_add_selected(_LayerOp, Operator):
         n = 0
         with core.suspended():
             for o in context.selected_objects:
-                if o.type in core.SOURCE_TYPES and not core.is_layer(o) and o not in have and o != L.surface \
+                if o.type in core.SOURCE_TYPES and not core.is_layer(o) and o not in have \
+                        and o not in core.surface_objects(L) \
                         and not o.get("os_generated"):
                     it = L.items.add()
                     it.obj = o
@@ -238,7 +298,7 @@ class OS_OT_item_copy_to_all(_LayerOp, Operator):
         if not (0 <= L.item_index < len(L.items)):
             return {'CANCELLED'}
         src = L.items[L.item_index]
-        keys = ("scale_min", "scale_max", "scale_jitter", "align_normal", "rot_z", "tilt", "sink")
+        keys = ("scale_min", "scale_max", "scale_jitter", "align_normal", "rot_z", "tilt", "sink", "wind_response")
         with core.suspended():
             for it in L.items:
                 for k in keys:
@@ -303,16 +363,20 @@ class OS_OT_paint_mask(_LayerOp, Operator):
     def execute(self, context):
         obj = _layer(context)
         L = obj.os_layer
-        surf = L.surface
-        if surf is None or surf.name not in context.view_layer.objects:
+        surfs = [s for s in core.surface_objects(L) if s.name in context.view_layer.objects]
+        if not surfs:
             self.report({'ERROR'}, "Superficie non disponibile")
             return {'CANCELLED'}
+        # con una collezione il gruppo serve su tutti gli oggetti: dove manca la
+        # maschera varrebbe 0 e lo scatter sparirebbe da quell'oggetto
         name = L.attr_name.strip() or ("os_mask_" + obj.name)
-        vg = surf.vertex_groups.get(name)
-        if vg is None:
-            vg = surf.vertex_groups.new(name=name)
-            vg.add(range(len(surf.data.vertices)), 1.0, 'REPLACE')
-        surf.vertex_groups.active_index = vg.index
+        for s in surfs:
+            if s.vertex_groups.get(name) is None:
+                g = s.vertex_groups.new(name=name)
+                g.add(range(len(s.data.vertices)), 1.0, 'REPLACE')
+        act = context.active_object
+        surf = act if act in surfs else surfs[0]
+        surf.vertex_groups.active_index = surf.vertex_groups[name].index
         with core.suspended():
             L.attr_name = name
             L.attr_use = True
@@ -519,15 +583,14 @@ class OS_OT_freeze(_LayerOp, Operator):
             if L.preview_density:
                 self.report({'WARNING'}, "Disattiva l'anteprima densita' prima di congelare")
                 return {'CANCELLED'}
-            surf = L.surface
-            had_rest = bool(surf is not None and getattr(surf, "add_rest_position_attribute", False))
+            missing = [s.name for s in core.surface_objects(L) if not getattr(s, "add_rest_position_attribute", False)]
             n = core.freeze(context, obj)
             msg = "Congelati %d punti" % (n or 0)
             if L.follow_surface:
                 if L.anchored:
                     msg += ", agganciati alla superficie"
-                    if not had_rest:
-                        msg += " (attivata 'Rest Position' su %s)" % surf.name
+                    if missing:
+                        msg += " (attivata 'Rest Position' su %s)" % ", ".join(missing[:3] + (["..."] if len(missing) > 3 else []))
                 else:
                     msg += " (aggancio non disponibile per questa superficie)"
             self.report({'INFO'}, msg)
@@ -539,7 +602,7 @@ classes = (
     OS_OT_items_sync, OS_OT_item_add_selected, OS_OT_item_remove, OS_OT_item_copy_to_all,
     OS_OT_transform_preset, OS_OT_density_preset, OS_OT_randomize_seed, OS_OT_paint_mask,
     OS_OT_toggle_preview, OS_OT_generate_lods, OS_OT_clear_lods, OS_OT_display_all, OS_OT_freeze,
-    OS_OT_generate_billboards, OS_OT_clear_billboards,
+    OS_OT_generate_billboards, OS_OT_clear_billboards, OS_OT_surface_from_selected,
 )
 
 

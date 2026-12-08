@@ -5,15 +5,15 @@ bl_info = {
     "name": "Organic Scatter",
     "description": "Scatter con pattern naturali, LOD per distanza dalla camera e placeholder per una viewport reattiva",
     "author": "Organic Scatter",
-    "version": (1, 2, 0),
+    "version": (1, 7, 0),
     "blender": (4, 2, 0),
     "location": "Vista 3D > Sidebar (N) > Scatter",
     "category": "Object",
 }
 
-from . import handlers, operators, presets, props, ui  # noqa: E402
+from . import frustum, handlers, operators, presets, props, ui  # noqa: E402
 
-_modules = (presets, props, operators, ui, handlers)
+_modules = (presets, props, operators, ui, handlers, frustum)
 
 
 def register():

@@ -15,10 +15,11 @@ si trascinano gli slider).
 """
 
 import json
+import math
 
 import bpy
 
-SIG_VERSION = 6
+SIG_VERSION = 12
 MOD_DIST = "OS Distribuzione"
 MOD_INST = "OS Istanze"
 LENS_NODE = "D:lens"
@@ -457,14 +458,31 @@ def _mask_field(b, sig, normal_field):
     return out
 
 
+def surface_geometry(b, sig):
+    """Superficie di scatter realizzata, nello spazio dell'oggetto scatter.
+
+    Con una collezione ogni figlio riceve un indice (``os_src``): le posizioni
+    di riposo sono nello spazio locale di ciascun oggetto, quindi l'aggancio
+    alla superficie animata deve cercare solo dentro lo stesso oggetto.
+    """
+    if sig.get("surf") == 'COLLECTION':
+        ci = b.new('GeometryNodeCollectionInfo', transform_space='RELATIVE')
+        b.bind_input("surface_coll", ci, "Collection")
+        b.feed(ci, "Separate Children", True)
+        b.feed(ci, "Reset Children", False)
+        geo = b.store(ci.outputs[0], "os_src", 'INT', b.new('GeometryNodeInputIndex').outputs[0], domain='INSTANCE')
+    else:
+        geo = sout(b.obj_info("surface", 'RELATIVE', False), "Geometry")
+    rl = b.new('GeometryNodeRealizeInstances')
+    b.feed(rl, "Geometry", geo)
+    return rl.outputs[0]
+
+
 def build_dist(tree, P, sig):
     b = Builder(tree, P)
     b.reset()
 
-    surf_info = b.obj_info("surface", 'RELATIVE', False)
-    rl = b.new('GeometryNodeRealizeInstances')
-    b.feed(rl, "Geometry", sout(surf_info, "Geometry"))
-    surf = rl.outputs[0]
+    surf = surface_geometry(b, sig)
 
     if sig["preview"]:
         sub = b.new('GeometryNodeSubdivideMesh')
@@ -518,7 +536,7 @@ def build_dist(tree, P, sig):
 # Albero 2: istanze, LOD camera, placeholder, culling
 # --------------------------------------------------------------------------
 
-def _follow_surface(b, pts):
+def _follow_surface(b, pts, sig, srf):
     """Riposiziona i punti congelati sulla superficie deformata del frame corrente.
 
     Ogni punto ha in ``os_rest`` la sua posizione sulla superficie a riposo.
@@ -527,11 +545,8 @@ def _follow_surface(b, pts):
     piu' vicino in spazio di riposo restituisce esattamente lo stesso punto
     della stessa faccia, di cui leggiamo posizione e normale attuali.
     """
-    surf_info = b.obj_info("surface", 'RELATIVE', False)
-    rl = b.new('GeometryNodeRealizeInstances')
-    b.feed(rl, "Geometry", sout(surf_info, "Geometry"))
     nrm = sout(b.new('GeometryNodeInputNormal'), "Normal")
-    m = b.store(rl.outputs[0], "os_dpos", 'FLOAT_VECTOR', b.position())
+    m = b.store(srf, "os_dpos", 'FLOAT_VECTOR', b.position())
     # normale di faccia, come l'uscita Normal di Distribute Points on Faces
     m = b.store(m, "os_dn", 'FLOAT_VECTOR', nrm, domain='FACE')
     rest, _ = b.named_attr("rest_position", 'FLOAT_VECTOR')
@@ -541,6 +556,7 @@ def _follow_surface(b, pts):
     rest_mesh = sp.outputs[0]
 
     anchor, _ = b.named_attr("os_rest", 'FLOAT_VECTOR')
+    src_id = b.named_attr("os_src", 'INT')[0] if sig.get("surf") == 'COLLECTION' else None
     out = []
     for name in ("os_dpos", "os_dn"):
         val, _ = b.named_attr(name, 'FLOAT_VECTOR')
@@ -549,12 +565,138 @@ def _follow_surface(b, pts):
         b.feed(sns, "Mesh", rest_mesh)
         b.feed(sns, "Value", val)
         b.feed(sns, "Sample Position", anchor)
+        if src_id is not None:
+            # stesso campo valutato sulla superficie (Group ID) e sui punti (Sample Group ID)
+            try:
+                b.feed(sns, "Group ID", src_id)
+                b.feed(sns, "Sample Group ID", src_id)
+            except KeyError:
+                pass
         out.append(sout(sns, "Value"))
 
     sp2 = b.new('GeometryNodeSetPosition')
     b.feed(sp2, "Geometry", pts)
     b.feed(sp2, "Position", out[0])
     return b.store(sp2.outputs[0], "os_n", 'FLOAT_VECTOR', b.vmath('NORMALIZE', out[1]))
+
+
+OCC_EPS = 0.05
+
+
+def _occlusion(b, sig, srf, isvp, pos, cam, dist, r_item):
+    """Selezione degli oggetti nascosti alla camera.
+
+    Due raggi verso la camera, dalla base e dalla cima dell'oggetto (alzate del
+    margine): l'oggetto e' nascosto solo se entrambi colpiscono un ostacolo.
+    L'altezza e' quella massima dell'oggetto scelto per il punto (stessa soglia
+    casuale ``r_item`` usata piu' avanti per separare gli oggetti).
+    """
+    ci = b.new('GeometryNodeCollectionInfo', transform_space='RELATIVE')
+    b.bind_input("occ_coll", ci, "Collection")
+    b.feed(ci, "Separate Children", False)
+    b.feed(ci, "Reset Children", False)
+    rl = b.new('GeometryNodeRealizeInstances')
+    b.feed(rl, "Geometry", ci.outputs[0])
+    tgt = b.join([b.switch('GEOMETRY', b.pb("occ_surf"), None, srf), rl.outputs[0]])
+    # fuori dal render e senza "Anche in viewport": bersaglio vuoto, nessun costo
+    off = b.boolean('AND', isvp, b.boolean('NOT', b.pb("occ_vp")))
+    tgt = b.switch('GEOMETRY', off, tgt, None)
+
+    h = 0.0
+    for i in reversed(range(sig["items"])):
+        k = "i%d_" % i
+        h = b.switch('FLOAT', b.compare('LESS_THAN', r_item, b.pf(k + "hi")), h, b.pf(k + "occh"))
+
+    cam_loc = sout(cam, "Location")
+    hidden = None
+    for lift in (b.pf("occ_margin"), b.math('ADD', h, b.pf("occ_margin"))):
+        up = b.new('ShaderNodeCombineXYZ')
+        b.feed(up, "Z", lift)
+        p = b.vmath('ADD', pos, up.outputs[0])
+        to_c = b.vmath('SUBTRACT', cam_loc, p)
+        d = b.vmath('NORMALIZE', to_c)
+        rc = b.new('GeometryNodeRaycast')
+        b.feed(rc, "Target Geometry", tgt)
+        # partenza appena staccata dal punto: la superficie sotto l'oggetto non conta
+        b.feed(rc, "Source Position", b.vmath('MULTIPLY_ADD', d, (OCC_EPS,) * 3, p))
+        b.feed(rc, "Ray Direction", d)
+        b.feed(rc, "Ray Length", b.math('SUBTRACT', b.vmath('LENGTH', to_c), OCC_EPS))
+        hit = sout(rc, "Is Hit")
+        hidden = hit if hidden is None else b.boolean('AND', hidden, hit)
+
+    near = b.compare('LESS_THAN', dist, b.pf("occ_near"))
+    return b.boolean('AND', hidden, b.boolean('NOT', near))
+
+
+LINE_SEGMENTS = 5
+
+
+def _wind_field(b, pos):
+    """Inclinazione da vento (vettore orizzontale, in radianti) per ogni punto.
+
+    Solo seni, niente rumore: un'onda che viaggia nel verso del vento, un
+    inviluppo piu' lento per le raffiche e un'oscillazione laterale veloce con
+    fase casuale per oggetto.
+    """
+    t = sout(b.new('GeometryNodeInputSceneTime'), "Seconds")
+    x = b.vmath('DOT_PRODUCT', pos, b.pv("w_dir"))
+    rw = b.rand_float("seed_wind")
+    ph = b.math('SUBTRACT', b.math('MULTIPLY_ADD', t, b.pf("w_om"), b.math('MULTIPLY', rw, b.pf("w_jit"))),
+                b.math('MULTIPLY', x, b.pf("w_k")))
+    ph2 = b.math('SUBTRACT', b.math('MULTIPLY', t, b.pf("w_om2")), b.math('MULTIPLY', x, b.pf("w_k2")))
+    env = b.math('MULTIPLY_ADD', b.math('SINE', ph2), b.pf("w_gh"), b.pf("w_g1"))
+    along = b.math('MULTIPLY', env, b.math('MULTIPLY_ADD', b.math('SINE', ph), b.pf("w_a"), b.pf("w_b")))
+    ph3 = b.math('MULTIPLY_ADD', t, b.pf("w_om3"), b.math('MULTIPLY', rw, 45.9))
+    cross = b.math('MULTIPLY', b.math('SINE', ph3), b.pf("w_c"))
+    tilt = b.vmath('ADD', b.vmath('SCALE', b.pv("w_dir"), scale=along), b.vmath('SCALE', b.pv("w_perp"), scale=cross))
+    return b.vmath('SCALE', tilt, scale=b.math('MULTIPLY_ADD', rw, 0.4, 0.8))
+
+
+def _wind_lines(b, sub, line, rot, s, lineh, wr):
+    """Linee spezzate realizzate, piegate ad arco dal vento (solo viewport).
+
+    Piega a curvatura costante verso l'asse dell'oggetto ruotato dal vento
+    ``wr``: angolo totale 2*phi, cosi' la corda resta inclinata come l'oggetto
+    rigido. Approssimata con polinomi (theta perpendicolare all'asse, |theta| ~ 2 phi):
+    per il vertice a quota u (0..1) laterale = h*u^2*theta/2, assiale = h*u*(1 - |theta|^2 u^2 / 6).
+    """
+    rv = b.new('FunctionNodeRotateVector')
+    b.feed(rv, "Vector", (0.0, 0.0, 1.0))
+    b.feed(rv, "Rotation", rot)
+    up = rv.outputs[0]
+    g = b.store(sub, "os_lb", 'FLOAT_VECTOR', b.position())
+    g = b.store(g, "os_lu", 'FLOAT_VECTOR', up)
+    g = b.store(g, "os_lh", 'FLOAT', b.math('MULTIPLY', lineh, s))
+    tilt = wr
+    if wr is not None:
+        cv = b.new('FunctionNodeRotateVector')
+        b.feed(cv, "Vector", up)
+        b.feed(cv, "Rotation", wr)
+        c = cv.outputs[0]
+        perp = b.vmath('SUBTRACT', c, b.vmath('SCALE', up, scale=b.vmath('DOT_PRODUCT', c, up)))
+        g = b.store(g, "os_lt", 'FLOAT_VECTOR', b.vmath('SCALE', perp, scale=2.0))
+    iop = b.new('GeometryNodeInstanceOnPoints')
+    b.feed(iop, "Points", g)
+    b.feed(iop, "Instance", line)
+    rl = b.new('GeometryNodeRealizeInstances')
+    b.feed(rl, "Geometry", iop.outputs[0])
+
+    base = b.named_attr("os_lb", 'FLOAT_VECTOR')[0]
+    u = b.math('SUBTRACT', b.separate_xyz(b.position())[2], b.separate_xyz(base)[2])
+    hu = b.math('MULTIPLY', b.named_attr("os_lh", 'FLOAT')[0], u)
+    axial = hu
+    pos = base
+    if tilt is not None:
+        th = b.named_attr("os_lt", 'FLOAT_VECTOR')[0]
+        uu = b.math('MULTIPLY', u, u)
+        axial = b.math('MULTIPLY', hu, b.math('MULTIPLY_ADD', b.math('MULTIPLY', b.vmath('DOT_PRODUCT', th, th), uu),
+                                                -1.0 / 6.0, 1.0))
+        pos = b.vmath('ADD', pos, b.vmath('SCALE', th, scale=b.math('MULTIPLY', hu, b.math('MULTIPLY', u, 0.5))))
+    pos = b.vmath('ADD', pos, b.vmath('SCALE', b.named_attr("os_lu", 'FLOAT_VECTOR')[0], scale=axial))
+    sp = b.new('GeometryNodeSetPosition')
+    b.feed(sp, "Geometry", rl.outputs[0])
+    b.feed(sp, "Position", pos)
+    return sp.outputs[0]
 
 
 def build_inst(tree, P, sig):
@@ -566,11 +708,14 @@ def build_inst(tree, P, sig):
         b.finish(geo_in)
         return
 
+    # un solo nodo per superficie: i parametri legati ("surface") devono essere unici
+    srf = surface_geometry(b, sig) if (sig.get("follow") or sig.get("occl")) else None
     if sig.get("follow"):
-        geo_in = _follow_surface(b, geo_in)
+        geo_in = _follow_surface(b, geo_in, sig, srf)
 
     isvp = b.new('GeometryNodeIsViewport').outputs[0]
     pos = b.position()
+    r_item = b.rand_float("seed_item")
 
     # --- sottoinsieme viewport
     rv = b.rand_float("seed_vp")
@@ -611,6 +756,19 @@ def build_inst(tree, P, sig):
     if sig["far"]:
         dels.append(b.compare('GREATER_THAN', dd, b.pf("far")))
 
+    if sig.get("backface"):
+        # superficie rivolta dalla parte opposta della camera (retro dei rilievi):
+        # si usa la normale del terreno, non l'orientamento dell'oggetto
+        n_srf, _ = b.named_attr("os_n", 'FLOAT_VECTOR')
+        to_c = b.vmath('NORMALIZE', b.vmath('SUBTRACT', sout(cam, "Location"), pos))
+        facing = b.vmath('DOT_PRODUCT', b.vmath('NORMALIZE', n_srf), to_c)
+        away = b.compare('LESS_THAN', facing, b.pf("bf_lim"))
+        near_bf = b.compare('LESS_THAN', dist, b.pf("bf_near"))
+        dels.append(b.boolean('AND', away, b.boolean('NOT', near_bf)))
+
+    if sig.get("occl"):
+        dels.append(_occlusion(b, sig, srf, isvp, pos, cam, dist, r_item))
+
     pts = b.delete(geo_in, b.any_of(dels))
 
     # --- indice LOD (0..3) o placeholder (4)
@@ -624,9 +782,10 @@ def build_inst(tree, P, sig):
     pts = b.store(pts, "os_lod", 'INT', lodsel)
     # oltre questa distanza gli oggetti con billboard usano il billboard
     pts = b.store(pts, "os_bb", 'BOOLEAN', b.compare('GREATER_THAN', dd, b.pf("bb_dist")))
+    if sig.get("wind"):
+        pts = b.store(pts, "os_w", 'FLOAT_VECTOR', _wind_field(b, pos))
 
     # --- campi condivisi
-    r_item = b.rand_float("seed_item")
     mval, mex = b.named_attr("os_mask", 'FLOAT')
     mask = b.switch('FLOAT', mex, 1.0, mval)
     sbd = b.math('MULTIPLY_ADD', mask, b.pf("sbd"), b.pf("sbd1"))
@@ -637,10 +796,18 @@ def build_inst(tree, P, sig):
     lod_attr, _ = b.named_attr("os_lod", 'INT')
     lod_sel = [b.compare('EQUAL', lod_attr, l, 'INT') for l in range(5)]
     bb_attr, _ = b.named_attr("os_bb", 'BOOLEAN')
-    not_proxy = b.boolean('NOT', lod_sel[4])
     cam_loc = sout(cam, "Location")
     to_cam = b.vmath('SUBTRACT', cam_loc, pos)
     from_cam = b.vmath('SUBTRACT', pos, cam_loc)
+    w_attr = b.named_attr("os_w", 'FLOAT_VECTOR')[0] if sig.get("wind") else None
+    line = None
+    if sig.get("lines"):
+        # la stessa spezzata per tutti gli oggetti: 5 segmenti uguali, altezza 1
+        ml = b.new('GeometryNodeMeshLine', mode='OFFSET')
+        b.feed(ml, "Count", LINE_SEGMENTS + 1)
+        b.feed(ml, "Start Location", (0.0, 0.0, 0.0))
+        b.feed(ml, "Offset", (0.0, 0.0, 1.0 / LINE_SEGMENTS))
+        line = ml.outputs[0]
 
     rest = pts
     item_out = []
@@ -653,22 +820,35 @@ def build_inst(tree, P, sig):
         sub = sout(sep, "Selection")
         rest = sout(sep, "Inverted")
 
-        src = b.obj_info(k + "src", 'ORIGINAL', True)
+        def oriented(key):
+            # Object Info 'ORIGINAL' ignora la trasformazione dell'oggetto: si
+            # riapplicano rotazione e scala (dell'oggetto stesso, o della sorgente
+            # per LOD e proxy generati, la cui mesh e' nello spazio della sorgente)
+            gi = b.obj_info(k + key, 'ORIGINAL', True)
+            xi = b.obj_info(k + key + "_xf", 'ORIGINAL', False)
+            tg = b.new('GeometryNodeTransform')
+            b.feed(tg, "Geometry", sout(gi, "Geometry"))
+            b.feed(tg, "Rotation", sout(xi, "Rotation"))
+            b.feed(tg, "Scale", sout(xi, "Scale"))
+            return tg.outputs[0]
+
         srcg = b.obj_info(k + "srcg", 'ORIGINAL', False)
-        geos = [sout(src, "Geometry")]
+        geos = [oriented("src")]
         for lv in (1, 2, 3):
-            geos.append(sout(b.obj_info(k + "lod%d" % lv, 'ORIGINAL', True), "Geometry"))
-        prx = b.obj_info(k + "proxy", 'ORIGINAL', True)
+            geos.append(oriented("lod%d" % lv))
         bb = b.new('GeometryNodeBoundBox')
         b.feed(bb, "Geometry", sout(srcg, "Geometry"))
-        geos.append(b.switch('GEOMETRY', b.pb(k + "hasprx"), sout(bb, "Bounding Box"), sout(prx, "Geometry")))
+        bbt = b.new('GeometryNodeTransform')
+        b.feed(bbt, "Geometry", sout(bb, "Bounding Box"))
+        b.feed(bbt, "Rotation", sout(srcg, "Rotation"))
+        b.feed(bbt, "Scale", sout(srcg, "Scale"))
+        geos.append(b.switch('GEOMETRY', b.pb(k + "hasprx"), bbt.outputs[0], oriented("proxy")))
 
         # scala
         s = b.math('MULTIPLY_ADD', rs, b.pf(k + "srange"), b.pf(k + "smin"))
         s = b.math('MULTIPLY', s, sbd)
         jv = b.vmath('MULTIPLY_ADD', rjv, b.pv(k + "jit"), (1.0, 1.0, 1.0))
         sv = b.vmath('SCALE', jv, scale=s)
-        sv = b.vmath('MULTIPLY', sv, sout(src, "Scale"))
 
         # orientamento
         mix = b.new('ShaderNodeMix', data_type='VECTOR')
@@ -691,17 +871,39 @@ def build_inst(tree, P, sig):
         b.feed(rr, "Rotate By", e2r.outputs[0])
         rot = rr.outputs[0]
 
-        # billboard: attivo per questo oggetto e oltre la distanza billboard
-        use_bb = b.boolean('AND', bb_attr, b.pb(k + "bbon"))
+        # vento: rotazione rigida attorno alla base, inclinazione os_w * risposta
+        rot_obj, wr, tilt = rot, None, None
+        if w_attr is not None:
+            tilt = b.vmath('SCALE', w_attr, scale=b.pf(k + "wresp"))
+            tx, ty, _ = b.separate_xyz(tilt)
+            axis = b.new('ShaderNodeCombineXYZ')
+            b.feed(axis, "X", b.math('MULTIPLY', ty, -1.0))
+            b.feed(axis, "Y", tx)
+            b.feed(axis, "Z", 1e-6)
+            aa = b.new('FunctionNodeAxisAngleToRotation')
+            b.feed(aa, "Axis", axis.outputs[0])
+            b.feed(aa, "Angle", b.vmath('LENGTH', tilt))
+            wr = aa.outputs[0]
+            rw_ = b.new('FunctionNodeRotateRotation', rotation_space='GLOBAL')
+            b.feed(rw_, "Rotation", rot)
+            b.feed(rw_, "Rotate By", wr)
+            rot_obj = rw_.outputs[0]
+
+        lines = _wind_lines(b, sub, line, rot, s, b.pf(k + "lineh"), wr) if line is not None else None
+
+        # billboard: oltre la distanza billboard, se l'oggetto ne ha uno attivo.
+        # Ha la precedenza anche sui placeholder; senza billboard resta l'ultimo LOD.
+        # "Solo billboard": a qualsiasi distanza
+        use_bb = b.boolean('AND', b.boolean('OR', bb_attr, b.pb(k + "bbonly")), b.pb(k + "bbon"))
         no_bb = b.boolean('NOT', use_bb)
 
         iops = []
         for lv in range(5):
             iop = b.new('GeometryNodeInstanceOnPoints')
             b.feed(iop, "Points", sub)
-            b.feed(iop, "Selection", lod_sel[lv] if lv == 4 else b.boolean('AND', lod_sel[lv], no_bb))
+            b.feed(iop, "Selection", b.boolean('AND', lod_sel[lv], no_bb))
             b.feed(iop, "Instance", geos[lv])
-            b.feed(iop, "Rotation", rot)
+            b.feed(iop, "Rotation", rot_obj)
             b.feed(iop, "Scale", sv)
             iops.append(iop.outputs[0])
 
@@ -716,22 +918,57 @@ def build_inst(tree, P, sig):
         t = b.math('FLOOR', b.math('MULTIPLY_ADD', phi, b.pf(k + "bbinv"), b.pf(k + "bbofs")))
         view = b.math('FLOORED_MODULO', t, b.pf(k + "bbn"))
         sub_bb = b.store(sub, "os_bb_view", 'FLOAT', view)
-        # orientamento: ruota solo attorno a Z, faccia (-Y) verso la camera
-        face = b.new('FunctionNodeAlignRotationToVector', axis='Y', pivot_axis='Z')
-        b.feed(face, "Factor", 1.0)
-        b.feed(face, "Vector", from_cam)
+        # orientamento: asse del billboard tra Z del mondo (0) e normale (1),
+        # poi rotazione solo attorno a quell'asse con la faccia (-Y) verso la camera
+        bmix = b.new('ShaderNodeMix', data_type='VECTOR')
+        try:
+            bmix.factor_mode = 'UNIFORM'
+        except Exception:
+            pass
+        b.feed(bmix, "Factor", b.pf(k + "bbup"))
+        b.feed(bmix, "A", (0.0, 0.0, 1.0))
+        b.feed(bmix, "B", n_attr)
+        bb_up = b.new('FunctionNodeAlignRotationToVector', axis='Z', pivot_axis='AUTO')
+        b.feed(bb_up, "Factor", 1.0)
+        b.feed(bb_up, "Vector", b.vmath('NORMALIZE', sout(bmix, "Result")))
+        # direzione della camera nello spazio locale dell'asse: rotazione attorno
+        # al suo Z locale finche' -Y guarda la camera
+        inv_up = b.new('FunctionNodeInvertRotation')
+        b.feed(inv_up, "Rotation", bb_up.outputs[0])
+        cl = b.new('FunctionNodeRotateVector')
+        b.feed(cl, "Vector", to_cam)
+        b.feed(cl, "Rotation", inv_up.outputs[0])
+        cx, cy, _ = b.separate_xyz(cl.outputs[0])
+        yaw = b.math('ADD', b.math('ARCTAN2', cy, cx), math.pi / 2.0)
+        yaw_e = b.new('ShaderNodeCombineXYZ')
+        b.feed(yaw_e, "Z", yaw)
+        yaw_r = b.new('FunctionNodeEulerToRotation')
+        b.feed(yaw_r, "Euler", yaw_e.outputs[0])
+        face = b.new('FunctionNodeRotateRotation', rotation_space='LOCAL')
+        b.feed(face, "Rotation", bb_up.outputs[0])
+        b.feed(face, "Rotate By", yaw_r.outputs[0])
+        face_rot = face.outputs[0]
+        if wr is not None:
+            fw = b.new('FunctionNodeRotateRotation', rotation_space='GLOBAL')
+            b.feed(fw, "Rotation", face_rot)
+            b.feed(fw, "Rotate By", wr)
+            face_rot = fw.outputs[0]
         iop = b.new('GeometryNodeInstanceOnPoints')
         b.feed(iop, "Points", sub_bb)
-        b.feed(iop, "Selection", b.boolean('AND', use_bb, not_proxy))
-        b.feed(iop, "Instance", sout(b.obj_info(k + "bb", 'ORIGINAL', True), "Geometry"))
-        b.feed(iop, "Rotation", face.outputs[0])
+        b.feed(iop, "Selection", use_bb)
+        b.feed(iop, "Instance", oriented("bb"))
+        b.feed(iop, "Rotation", face_rot)
         b.feed(iop, "Scale", sv)
         iops.append(iop.outputs[0])
         tr = b.new('GeometryNodeTranslateInstances')
         b.feed(tr, "Instances", b.join(iops))
         b.feed(tr, "Translation", b.pv(k + "sink"))
         b.feed(tr, "Local Space", True)
-        item_out.append(tr.outputs[0])
+        out = tr.outputs[0]
+        if lines is not None:
+            # Switch e' pigro: in viewport non si calcolano le istanze, in render le linee
+            out = b.switch('GEOMETRY', isvp, out, lines)
+        item_out.append(out)
 
     inst = b.join(item_out) if item_out else b.join([])
     m2p = b.new('GeometryNodeMeshToPoints')

@@ -13,8 +13,29 @@ def _upd(self, context):
     core.on_prop_update(self.id_data, context)
 
 
+def _lod_zone_update(self, context):
+    """Distanze LOD: oltre all'update, mostra le zone nel frustum della camera."""
+    from . import frustum
+    frustum.note_change(self.id_data)
+    _upd(self, context)
+
+
 def _poll_surface(self, obj):
     return obj.type == 'MESH' and not obj.os_layer.is_scatter
+
+
+def _poll_surface_coll(self, coll):
+    """Niente collezioni con layer di scatter dentro (dipendenza circolare) o la libreria LOD."""
+    if coll.name.startswith("OS LOD Library"):
+        return False
+    return not any(o.os_layer.is_scatter or o.get("os_generated") for o in coll.all_objects)
+
+
+SURFACE_MODES = [
+    ('OBJECT', "Oggetto", "Distribuisci su un singolo oggetto mesh", 'OBJECT_DATA', 0),
+    ('COLLECTION', "Collezione", "Distribuisci su tutti gli oggetti mesh di una collezione, come un'unica superficie",
+     'OUTLINER_COLLECTION', 1),
+]
 
 
 def _poll_source(self, obj):
@@ -56,7 +77,20 @@ DISPLAY_MODES = [
     ('PROXY', "Placeholder", "Viewport: tutti gli oggetti come placeholder a pochissimi poligoni", 'MESH_CUBE', 1),
     ('HYBRID', "Ibrido", "Viewport: LOD reali vicino alla camera, placeholder oltre il raggio ibrido", 'MOD_DECIM', 2),
     ('LOD', "LOD (render)", "Viewport identica al render: LOD in base alla distanza dalla camera", 'RESTRICT_RENDER_OFF', 3),
+    ('LINES', "Linee vento", "Viewport: ogni oggetto e' una linea spezzata di 5 segmenti alta come l'oggetto, che si "
+                             "piega col vento. Leggerissima: per regolare frequenza e intensita' del movimento",
+     'FORCE_WIND', 4),
 ]
+
+
+def _wind_preset_items(self, context):
+    from . import presets
+    return [(k, v[0], v[1], v[2], i) for i, (k, v) in enumerate(presets.WIND_PRESETS.items())]
+
+
+def _wind_preset_update(self, context):
+    from . import presets
+    presets.apply_wind_preset(self.id_data, self.wind_preset)
 
 
 # ==========================================================================
@@ -97,6 +131,15 @@ class OS_Item(PropertyGroup):
                                description="Piano con le viste renderizzate (generato con 'Genera billboard')")
     use_billboard: BoolProperty(name="Usa billboard", default=True, update=_upd,
                                 description="Usa il billboard di questo oggetto come ultimo LOD, oltre la distanza billboard")
+    billboard_only: BoolProperty(name="Solo billboard", default=False, update=_upd,
+                                 description="Usa il billboard a qualsiasi distanza (es. erba fatta con un piano texturizzato)")
+    bb_up: FloatProperty(name="Asse billboard", default=0.0, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                         description="0 = verticale (Z del mondo)  1 = perpendicolare alla superficie. Attorno a "
+                                     "quest'asse il billboard ruota per rivolgere sempre la faccia alla camera")
+    wind_response: FloatProperty(name="Risposta al vento", default=1.0, min=0.0, soft_max=2.0, subtype='FACTOR',
+                                 update=_upd,
+                                 description="Quanto questo oggetto si muove col vento: 0 = fermo (rocce), "
+                                             "1 = normale, oltre 1 = piu' flessibile (erba alta)")
 
 
 # ==========================================================================
@@ -113,8 +156,13 @@ class OS_Layer(PropertyGroup):
         description="Con la distribuzione congelata, i punti restano agganciati alla superficie e ne seguono le "
                     "deformazioni animate (displacement, shape key, armature, onde...) senza ridistribuire")
 
+    surface_mode: EnumProperty(name="Superficie", items=SURFACE_MODES, default='OBJECT', update=_upd)
     surface: PointerProperty(name="Superficie", type=bpy.types.Object, poll=_poll_surface, update=_upd,
                              description="Oggetto mesh su cui distribuire")
+    surface_collection: PointerProperty(name="Collezione superficie", type=bpy.types.Collection,
+                                        poll=_poll_surface_coll, update=_upd,
+                                        description="Collezione di oggetti mesh che insieme formano la superficie "
+                                                    "di scatter (densita' e maschere continue tra gli oggetti)")
     source_collection: PointerProperty(name="Collezione", type=bpy.types.Collection,
                                        description="Collezione con gli oggetti da distribuire (usa 'Sincronizza' dopo averla cambiata)")
     items: CollectionProperty(type=OS_Item)
@@ -228,21 +276,25 @@ class OS_Layer(PropertyGroup):
                                 description="Suddivisioni della superficie per l'anteprima (alto = piu' dettaglio, piu' lento)")
 
     # ---------------- LOD
-    lod_count: IntProperty(name="Livelli LOD", default=2, min=0, max=3, update=_upd,
+    lod_count: IntProperty(name="Livelli LOD", default=2, min=0, max=3, update=_lod_zone_update,
                            description="Numero di livelli di dettaglio oltre all'originale")
     lod_method: EnumProperty(name="Algoritmo", default='COLLAPSE', items=[
         ('COLLAPSE', "Collapse", "Edge collapse (organico: piante, rocce)", 'MOD_DECIM', 0),
         ('PLANAR_COLLAPSE', "Planare + Collapse", "Dissolve le zone piatte poi collassa (hard surface, edifici)", 'MOD_TRIANGULATE', 1),
         ('UNSUBDIV', "Un-subdivide", "Inverte le suddivisioni (mesh a quad regolari)", 'MOD_SUBSURF', 2),
     ], description="Algoritmo di decimazione per generare i LOD")
+    lod_foliage: BoolProperty(name="Fogliame e rametti: sfoltisci", default=True,
+                              description="Le card con alpha (foglie, erba) e i tanti piccoli pezzi separati (rametti) "
+                                          "non vengono decimati, che li distruggerebbe o non li ridurrebbe: se ne elimina "
+                                          "una parte e le card restanti vengono ingrandite per conservare la chioma")
     lod_ratio1: FloatProperty(name="LOD1", default=40.0, min=0.1, max=100.0, subtype='PERCENTAGE', update=_upd,
                               description="Percentuale di poligoni mantenuti")
     lod_ratio2: FloatProperty(name="LOD2", default=12.0, min=0.1, max=100.0, subtype='PERCENTAGE', update=_upd)
     lod_ratio3: FloatProperty(name="LOD3", default=3.0, min=0.1, max=100.0, subtype='PERCENTAGE', update=_upd)
-    lod_dist1: FloatProperty(name="Da", default=20.0, min=0.0, unit='LENGTH', update=_upd,
+    lod_dist1: FloatProperty(name="Da", default=20.0, min=0.0, unit='LENGTH', update=_lod_zone_update,
                              description="Distanza dalla camera oltre la quale si usa questo LOD")
-    lod_dist2: FloatProperty(name="Da", default=50.0, min=0.0, unit='LENGTH', update=_upd)
-    lod_dist3: FloatProperty(name="Da", default=120.0, min=0.0, unit='LENGTH', update=_upd)
+    lod_dist2: FloatProperty(name="Da", default=50.0, min=0.0, unit='LENGTH', update=_lod_zone_update)
+    lod_dist3: FloatProperty(name="Da", default=120.0, min=0.0, unit='LENGTH', update=_lod_zone_update)
     lod_dither: FloatProperty(name="Transizione morbida", default=0.15, min=0.0, max=0.6, subtype='FACTOR', update=_upd,
                               description="Sfuma casualmente le soglie dei LOD per evitare linee di stacco visibili")
     proxy_type: EnumProperty(name="Placeholder", default='HULL', items=[
@@ -261,7 +313,7 @@ class OS_Layer(PropertyGroup):
     use_billboards: BoolProperty(name="Billboard come ultimo LOD", default=True, update=_upd,
                                  description="Oltre la distanza billboard, gli oggetti che hanno un billboard "
                                              "vengono sostituiti da un piano renderizzato rivolto alla camera")
-    bb_distance: FloatProperty(name="Da", default=200.0, min=0.0, unit='LENGTH', update=_upd,
+    bb_distance: FloatProperty(name="Da", default=200.0, min=0.0, unit='LENGTH', update=_lod_zone_update,
                                description="Distanza dalla camera oltre la quale si usa il billboard")
     bb_views: IntProperty(name="Viste", default=8, min=1, max=32,
                           description="Angolazioni renderizzate attorno all'oggetto: ogni istanza mostra la vista "
@@ -288,6 +340,56 @@ class OS_Layer(PropertyGroup):
                                description="Raggio tipico degli oggetti: evita di tagliare chiome che entrano in camera")
     near_keep: FloatProperty(name="Mantieni vicino", default=10.0, min=0.0, unit='LENGTH', update=_upd,
                              description="Gli oggetti entro questa distanza restano sempre (ombre e riflessi)")
+    backface_cull: BoolProperty(name="Culling versanti nascosti", default=False, update=_upd,
+                                description="Elimina gli oggetti appoggiati su superfici rivolte dalla parte opposta "
+                                            "rispetto alla camera (retro di colline e dune), che la camera non vede")
+    backface_tolerance: FloatProperty(name="Tolleranza", default=radians(15), min=0.0, max=radians(90),
+                                      subtype='ANGLE', update=_upd,
+                                      description="Quanto la superficie puo' essere girata oltre il profilo prima di "
+                                                  "eliminare gli oggetti: aumentala per oggetti alti che sporgono "
+                                                  "oltre il crinale")
+    occlusion_cull: BoolProperty(name="Culling oggetti occlusi", default=False, update=_upd,
+                                 description="Elimina gli oggetti nascosti alla camera da rilievi della superficie "
+                                             "o da altri oggetti (test a raggi dalla base e dalla cima di ogni oggetto)")
+    occlusion_margin: FloatProperty(name="Margine", default=0.5, min=0.0, soft_max=20.0, unit='LENGTH', update=_upd,
+                                    description="Alza i punti di controllo di ogni oggetto: resta se la camera vede la "
+                                                "base o la cima alzate di questo margine. Aumentalo per tenere oggetti "
+                                                "appena dietro un crinale, chiome larghe o ombre")
+    occlusion_surface: BoolProperty(name="Superficie come ostacolo", default=True, update=_upd,
+                                    description="Rilievi e colline della superficie di scatter nascondono gli oggetti")
+    occlusion_collection: PointerProperty(name="Ostacoli", type=bpy.types.Collection, poll=_poll_surface_coll,
+                                          update=_upd,
+                                          description="Collezione di oggetti (edifici, rocce, terreni) che nascondono "
+                                                      "gli oggetti di scatter. Le istanze di scatter non fanno da ostacolo")
+    occlusion_viewport: BoolProperty(name="Anche in viewport", default=False, update=_upd,
+                                     description="Applica il culling anche in viewport (rispetto alla camera, non alla vista)")
+
+    # ---------------- vento
+    wind_use: BoolProperty(name="Vento", default=False, update=_upd,
+                           description="Fa oscillare le istanze come mosse dal vento (rotazione attorno alla base, "
+                                       "calcolo leggerissimo, anche in render)")
+    wind_preset: EnumProperty(name="Preset vento", items=_wind_preset_items, update=_wind_preset_update,
+                              description="Imposta tutti i parametri del vento")
+    wind_direction: FloatProperty(name="Direzione", default=0.0, subtype='ANGLE', update=_upd,
+                                  description="Verso cui soffia il vento (0 = +X, 90 = +Y)")
+    wind_strength: FloatProperty(name="Intensita'", default=radians(8), min=0.0, max=radians(60), subtype='ANGLE',
+                                 update=_upd, description="Inclinazione massima degli oggetti")
+    wind_lean: FloatProperty(name="Piega costante", default=0.3, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                             description="Parte dell'inclinazione sempre presente nel verso del vento: 0 = oscillano "
+                                         "avanti e indietro, 1 = restano piegati e vibrano poco")
+    wind_frequency: FloatProperty(name="Frequenza", default=0.5, min=0.0, soft_max=5.0, precision=2, update=_upd,
+                                  description="Oscillazioni al secondo")
+    wind_wavelength: FloatProperty(name="Dimensione onde", default=14.0, min=0.1, soft_max=200.0, unit='LENGTH',
+                                   update=_upd,
+                                   description="Distanza tra due fronti d'onda che attraversano il campo: piccola = "
+                                               "movimento frammentato, grande = tutto il campo si muove insieme")
+    wind_gust: FloatProperty(name="Raffiche", default=0.5, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                             description="Variazione lenta dell'intensita': zone piu' calme e zone piu' battute che "
+                                         "scorrono nel verso del vento")
+    wind_turbulence: FloatProperty(name="Turbolenza", default=0.25, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                                   description="Oscillazione laterale veloce e indipendente per ogni oggetto")
+    wind_variation: FloatProperty(name="Variazione", default=0.3, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                                  description="Sfasamento casuale tra oggetti vicini: 0 = si muovono all'unisono")
 
     # ---------------- viewport
     display_mode: EnumProperty(name="Viewport", items=DISPLAY_MODES, default='HYBRID', update=_upd)
@@ -309,9 +411,15 @@ class OS_Settings(PropertyGroup):
     layer_index: IntProperty(default=0)
     auto_update: BoolProperty(name="Aggiornamento live", default=True,
                               description="Aggiorna lo scatter a ogni modifica. Disattiva su scene pesanti e usa 'Aggiorna'")
+    scatter_collection: PointerProperty(type=bpy.types.Collection, options={'HIDDEN'},
+                                        description="Collezione dei layer di scatter di questa scena")
     # creazione guidata
+    new_surface_mode: EnumProperty(name="Superficie", items=SURFACE_MODES, default='OBJECT')
     new_surface: PointerProperty(name="Superficie", type=bpy.types.Object, poll=_poll_surface,
                                  description="Oggetto su cui distribuire")
+    new_surface_collection: PointerProperty(name="Collezione superficie", type=bpy.types.Collection,
+                                            poll=_poll_surface_coll,
+                                            description="Collezione di oggetti mesh su cui distribuire")
     new_collection: PointerProperty(name="Collezione", type=bpy.types.Collection,
                                     description="Collezione con gli oggetti da distribuire")
     new_preset: EnumProperty(name="Pattern", items=_new_preset_items)

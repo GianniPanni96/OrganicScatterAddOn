@@ -178,6 +178,31 @@ def run():
     check(min(o[0] for o in orient) > 0.999, "billboard rivolti verso la camera (dot min %.4f)" % min(o[0] for o in orient))
     check(min(o[1] for o in orient) > 0.999, "billboard verticali (ruotano solo su Z)")
 
+    def by_zone():
+        d = bpy.context.evaluated_depsgraph_get()
+        d.update()
+        far_names, near_names = set(), set()
+        for inst in d.object_instances:
+            if inst.is_instance and inst.parent and inst.parent.original == obj:
+                o = inst.object.original
+                name = o.name if o is not obj else "<geom>"
+                (far_names if (inst.matrix_world.translation - camp).length > 40.0 else near_names).add(name)
+        return far_names, near_names
+
+    # placeholder: i billboard restano billboard oltre la distanza
+    L.display_mode = 'PROXY'
+    far_n, near_n = by_zone()
+    check(far_n and all(n.endswith("_BB") for n in far_n), "modalita' Placeholder: oltre la distanza solo billboard %s" % sorted(far_n))
+    check("<geom>" in near_n and not any(n.endswith("_BB") for n in near_n), "modalita' Placeholder: vicino placeholder")
+    L.display_mode = 'LOD'
+    # senza billboard: fallback all'ultimo LOD anche oltre la distanza
+    items["Tree_A"].use_billboard = False
+    far_n, _ = by_zone()
+    check("Tree_A" in far_n and "Tree_A_BB" not in far_n, "senza billboard: oltre la distanza resta il LOD (Tree_A)")
+    items["Tree_A"].use_billboard = True
+    dg = bpy.context.evaluated_depsgraph_get()
+    dg.update()
+
     # ---- indice vista per istanza (richiede l'API GeometrySet, Blender 4.3+)
     ev = obj.evaluated_get(dg)
     if hasattr(ev, "evaluated_geometry"):

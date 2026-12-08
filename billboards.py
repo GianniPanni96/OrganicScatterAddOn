@@ -241,6 +241,9 @@ def bake(context, src, res=512, views=8, samples=48, margin=0.04, translucency=0
     if not len(base.polygons):
         bpy.data.meshes.remove(base)
         raise RuntimeError("Oggetto senza superfici")
+    # l'oggetto va ripreso come appare in scena: rotazione e scala incluse
+    # (il billboard generato ha trasformazione identita')
+    base.transform(src.matrix_world.to_3x3().to_4x4())
     # materiali collegati all'oggetto (non alla mesh)
     for i, slot in enumerate(src.material_slots):
         if slot.link == 'OBJECT' and slot.material and i < len(base.materials):

@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "organic_scatter"
-version = "1.2.0"
+version = "1.7.0"
 name = "Organic Scatter"
 tagline = "Scatter naturale con LOD per camera e placeholder low-poly"
 maintainer = "Organic Scatter"
@@ -20,5 +20,6 @@ paths_exclude_pattern = [
   "/dist/",
   "/.git/",
   "/README.md",
+  "/AGENTS.md",
   "*.zip",
 ]

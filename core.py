@@ -106,8 +106,34 @@ def surface_stats(surf):
     return res
 
 
+def surface_objects(L):
+    """Oggetti mesh che formano la superficie del layer."""
+    if L.surface_mode == 'COLLECTION':
+        c = L.surface_collection
+        if c is None:
+            return []
+        return [o for o in c.all_objects if o.type == 'MESH' and not is_layer(o) and not o.get("os_generated")]
+    s = L.surface
+    return [s] if s is not None and s.type == 'MESH' else []
+
+
+def surface_label(L):
+    if L.surface_mode == 'COLLECTION':
+        return L.surface_collection.name if L.surface_collection else ""
+    return L.surface.name if L.surface else ""
+
+
+def layer_surface_stats(L):
+    """(area, z min, z max) sommando tutti gli oggetti della superficie."""
+    objs = surface_objects(L)
+    if not objs:
+        return (0.0, 0.0, 1.0)
+    st = [surface_stats(o) for o in objs]
+    return (sum(s[0] for s in st), min(s[1] for s in st), max(s[2] for s in st))
+
+
 def effective_density(L):
-    area = surface_stats(L.surface)[0]
+    area = layer_surface_stats(L)[0]
     d = L.density
     capped = False
     if L.use_limit and area > 0.0:
@@ -178,6 +204,12 @@ def preview_material():
     return mat
 
 
+def surface_params(L):
+    if L.surface_mode == 'COLLECTION':
+        return {"surface_coll": L.surface_collection}
+    return {"surface": L.surface}
+
+
 def dist_params(obj, L, scene):
     has_prox_target = L.prox_object is not None or L.prox_collection is not None
     sig = {
@@ -191,8 +223,9 @@ def dist_params(obj, L, scene):
         "alt": bool(L.alt_use),
         "attr": bool(L.attr_use and L.attr_name.strip()),
         "prox": bool(L.prox_use and has_prox_target),
+        "surf": L.surface_mode,
     }
-    P = {"surface": L.surface}
+    P = surface_params(L)
     if sig["preview"]:
         P["prev_level"] = int(L.preview_subdiv)
         P["prev_mat"] = preview_material()
@@ -242,7 +275,7 @@ def dist_params(obj, L, scene):
 
     if sig["alt"]:
         if L.alt_relative:
-            _, z0, z1 = surface_stats(L.surface)
+            _, z0, z1 = layer_surface_stats(L)
             h = max(z1 - z0, 1e-3)
             lo, hi = sorted((L.alt_min_rel, L.alt_max_rel))
             _band(P, "alt", z0 + lo * h, z0 + hi * h, L.alt_falloff_rel * h, lo <= 1e-4, hi >= 1.0 - 1e-4)
@@ -294,10 +327,17 @@ def camera_frustum(cam, scene, margin):
     return sensor * 0.5 * (1.0 + margin), ax, ay
 
 
+def line_height(obj):
+    """Altezza della linea vento: cima dell'oggetto (rotazione e scala incluse) sopra l'origine."""
+    m = obj.matrix_world.to_3x3()
+    zs = [(m @ Vector(c)).z for c in obj.bound_box]
+    top, ext = max(zs), max(zs) - min(zs)
+    return float(top if top > ext * 0.25 else max(ext, 1e-3))
+
+
 def is_following(L):
     """I punti congelati seguono la superficie animata?"""
-    return bool(L.frozen and L.anchored and L.follow_surface
-                and L.surface is not None and L.surface.type == 'MESH')
+    return bool(L.frozen and L.anchored and L.follow_surface and surface_objects(L))
 
 
 def _valid_items(L):
@@ -313,7 +353,12 @@ def inst_params(obj, L, scene):
         "items": len(L.items),
         "frustum": bool(L.frustum_cull and persp),
         "far": bool(L.use_far_cull and cam is not None),
+        "backface": bool(L.backface_cull and cam is not None),
+        "occl": bool(L.occlusion_cull and cam is not None),
+        "wind": bool(L.wind_use),
+        "lines": L.display_mode == 'LINES',
         "follow": is_following(L),
+        "surf": L.surface_mode,
     }
     if sig["preview"]:
         return sig, {}
@@ -352,8 +397,33 @@ def inst_params(obj, L, scene):
         P["fr_vp"] = bool(L.frustum_viewport)
     if sig["far"]:
         P["far"] = float(L.far_distance)
-    if sig["follow"]:
-        P["surface"] = L.surface
+    if sig["backface"]:
+        P["bf_lim"] = -math.sin(float(L.backface_tolerance))
+        P["bf_near"] = float(L.near_keep)
+    if sig["occl"]:
+        P["occ_surf"] = bool(L.occlusion_surface)
+        P["occ_coll"] = L.occlusion_collection
+        P["occ_vp"] = bool(L.occlusion_viewport)
+        P["occ_margin"] = float(L.occlusion_margin)
+        P["occ_near"] = float(L.near_keep)
+    if sig["wind"]:
+        a = float(L.wind_direction)
+        tau = 2.0 * math.pi
+        s, lean = float(L.wind_strength), float(L.wind_lean)
+        om = tau * float(L.wind_frequency)
+        kw = tau / max(float(L.wind_wavelength), 1e-3)
+        g = float(L.wind_gust)
+        P.update({
+            "seed_wind": seed + 41,
+            "w_dir": (math.cos(a), math.sin(a), 0.0), "w_perp": (-math.sin(a), math.cos(a), 0.0),
+            "w_om": om, "w_k": kw, "w_jit": tau * float(L.wind_variation),
+            # raffiche: inviluppo piu' lento e piu' largo che scorre nel verso del vento
+            "w_om2": om * 0.31, "w_k2": kw * 0.37, "w_gh": g * 0.5, "w_g1": 1.0 - g * 0.5,
+            "w_a": s * (1.0 - lean), "w_b": s * lean,
+            "w_om3": om * 2.7, "w_c": s * float(L.wind_turbulence),
+        })
+    if sig["follow"] or sig["occl"]:
+        P.update(surface_params(L))
     P["bb_dist"] = float(L.bb_distance) if cam is not None else BIG
 
     valid = _valid_items(L)
@@ -385,6 +455,14 @@ def inst_params(obj, L, scene):
         nv = max(int(bbo.get("os_bb_views", 1)), 1) if bbo is not None else 1
         P[k + "bb"] = bbo
         P[k + "bbon"] = bbo is not None
+        P[k + "bbonly"] = bool(bbo is not None and it.billboard_only)
+        P[k + "bbup"] = float(it.bb_up)
+        # rotazione/scala da riapplicare: LOD e proxy generati hanno la mesh nello
+        # spazio della sorgente; gli oggetti assegnati a mano (e i billboard) la propria
+        for key in ("src", "lod1", "lod2", "lod3", "proxy"):
+            o = P[k + key]
+            P[k + key + "_xf"] = src if (o is None or o.get("os_generated")) else o
+        P[k + "bb_xf"] = bbo
         P[k + "bbn"] = float(nv)
         P[k + "bbinv"] = nv / (2.0 * math.pi)
         P[k + "bbofs"] = nv / 4.0 + 0.5
@@ -395,6 +473,13 @@ def inst_params(obj, L, scene):
         P[k + "align"] = float(it.align_normal)
         P[k + "rot"] = (float(it.tilt), float(it.tilt), float(it.rot_z))
         P[k + "sink"] = (0.0, 0.0, float(it.sink))
+        if sig["wind"]:
+            P[k + "wresp"] = float(it.wind_response) if src is not None else 0.0
+        if sig["lines"]:
+            P[k + "lineh"] = line_height(src) if src is not None else 0.0
+        if sig["occl"]:
+            # altezza massima dell'istanza (per eccesso): punto di controllo in cima
+            P[k + "occh"] = float(max(src.dimensions) * smax * (1.0 + j)) if src is not None else 0.0
     return sig, P
 
 
@@ -426,14 +511,15 @@ def update_layer(obj, scene=None, force=False):
         except Exception:
             pass
 
-    if L.surface is not None:
+    has_surface = bool(surface_objects(L))
+    if has_surface:
         dsig, dP = dist_params(obj, L, scene)
         NB.apply(md.node_group, dsig, dP, NB.build_dist, force)
     isig, iP = inst_params(obj, L, scene)
     NB.apply(mi.node_group, isig, iP, NB.build_inst, force)
     NB.ensure_lens_driver(mi.node_group, active_camera(L, scene))
 
-    want = not L.frozen and L.surface is not None
+    want = not L.frozen and has_surface
     if md.show_viewport != want:
         md.show_viewport = want
     if md.show_render != want:
@@ -468,6 +554,51 @@ def _child_collection(scene, name, hide=False):
 
 def library_collection(scene):
     return _child_collection(scene, LIBRARY_COLLECTION, hide=True)
+
+
+def collection_scenes(col):
+    """Scene in cui la collezione e' collegata (a qualsiasi profondita')."""
+    return [s for s in bpy.data.scenes if col in s.collection.children_recursive]
+
+
+def scatter_collection(scene):
+    """Collezione dei layer di QUESTA scena. Mai condivisa tra scene: una
+    collezione collegata a piu' scene porterebbe gli scatter di una nelle altre."""
+    S = scene.os_settings
+
+    def own(c):
+        try:
+            return c is not None and collection_scenes(c) == [scene]
+        except ReferenceError:
+            return False
+
+    if own(S.scatter_collection):
+        return S.scatter_collection
+    legacy = bpy.data.collections.get(SCATTER_COLLECTION)
+    if own(legacy):
+        S.scatter_collection = legacy
+        return legacy
+    col = bpy.data.collections.new("%s [%s]" % (SCATTER_COLLECTION, scene.name))
+    scene.collection.children.link(col)
+    S.scatter_collection = col
+    return col
+
+
+def surface_collection_from(objs, name):
+    """Collezione (con fake user, non collegata alla scena) che raggruppa gli
+    oggetti scelti come superficie: restano nelle loro collezioni."""
+    col = bpy.data.collections.get(name)
+    if col is None or not col.get("os_surface"):
+        col = bpy.data.collections.new(name)
+        col["os_surface"] = True
+        col.use_fake_user = True
+    for o in list(col.objects):
+        if o not in objs:
+            col.objects.unlink(o)
+    for o in objs:
+        if o.name not in col.objects:
+            col.objects.link(o)
+    return col
 
 
 def guess_transform_preset(name):
@@ -546,17 +677,22 @@ def sync_refs(scene):
     return changed, new_objs
 
 
-def create_layer(context, surface, collection, name=None):
-    scene = context.scene
-    name = name or "Scatter_%s_%s" % (surface.name, collection.name if collection else "")
+def create_layer(context, surface, collection, name=None, surface_collection=None, scene=None):
+    scene = scene or context.scene
+    sname = surface_collection.name if surface_collection is not None else surface.name
+    name = name or "Scatter_%s_%s" % (sname, collection.name if collection else "")
     me = bpy.data.meshes.new(name)
     obj = bpy.data.objects.new(name, me)
-    _child_collection(scene, SCATTER_COLLECTION).objects.link(obj)
+    scatter_collection(scene).objects.link(obj)
     obj.lock_location = obj.lock_rotation = obj.lock_scale = (True, True, True)
     with suspended():
         L = obj.os_layer
         L.is_scatter = True
-        L.surface = surface
+        if surface_collection is not None:
+            L.surface_mode = 'COLLECTION'
+            L.surface_collection = surface_collection
+        else:
+            L.surface = surface
         L.source_collection = collection
         L.seed = random.randint(0, 9999)
     sync_items(obj)
@@ -614,7 +750,8 @@ def freeze(context, obj):
     if md is None or mi is None:
         return False
     if L.follow_surface:
-        ensure_rest_position(L.surface)
+        for s in surface_objects(L):
+            ensure_rest_position(s)
     mi.show_viewport = False
     dg = context.evaluated_depsgraph_get()
     dg.update()

@@ -96,20 +96,56 @@ PRESET_LOOKUP = {p[0]: p for p in DENSITY_PRESETS}
 TRANSFORM_PRESETS = {
     "TREES": ("Alberi", "Verticali, leggera inclinazione, grande variazione di scala", 'OUTLINER_OB_FORCE_FIELD', {
         "scale_min": 0.75, "scale_max": 1.3, "scale_jitter": 0.06, "align_normal": 0.0,
-        "rot_z": radians(360), "tilt": radians(3), "sink": -0.05}),
+        "rot_z": radians(360), "tilt": radians(3), "sink": -0.05, "wind_response": 0.6}),
     "BUSHES": ("Cespugli", "Seguono un po' il terreno, forma variabile", 'MESH_ICOSPHERE', {
         "scale_min": 0.6, "scale_max": 1.4, "scale_jitter": 0.15, "align_normal": 0.3,
-        "rot_z": radians(360), "tilt": radians(6), "sink": -0.03}),
+        "rot_z": radians(360), "tilt": radians(6), "sink": -0.03, "wind_response": 0.8}),
     "GRASS": ("Erba e piante", "Allineate parzialmente al terreno, inclinazioni casuali", 'STRANDS', {
         "scale_min": 0.6, "scale_max": 1.25, "scale_jitter": 0.18, "align_normal": 0.6,
-        "rot_z": radians(360), "tilt": radians(12), "sink": 0.0}),
+        "rot_z": radians(360), "tilt": radians(12), "sink": 0.0, "wind_response": 1.2}),
     "ROCKS": ("Rocce", "Orientamento libero, parzialmente interrate, forme molto variate", 'MESH_ICOSPHERE', {
         "scale_min": 0.35, "scale_max": 1.6, "scale_jitter": 0.3, "align_normal": 1.0,
-        "rot_z": radians(360), "tilt": radians(40), "sink": -0.15}),
+        "rot_z": radians(360), "tilt": radians(40), "sink": -0.15, "wind_response": 0.0}),
     "DEBRIS": ("Detriti e foglie", "Appoggiati sulla superficie, rotazione libera sul piano", 'FORCE_TURBULENCE', {
         "scale_min": 0.5, "scale_max": 1.5, "scale_jitter": 0.2, "align_normal": 1.0,
-        "rot_z": radians(360), "tilt": radians(8), "sink": 0.0}),
+        "rot_z": radians(360), "tilt": radians(8), "sink": 0.0, "wind_response": 0.2}),
 }
+
+
+# Vento: intensita' (angolo), piega costante, frequenza (Hz), dimensione onde (m),
+# raffiche, turbolenza, variazione
+WIND_PRESETS = {
+    "CALM": ("Aria calma", "Movimento appena percettibile, lento e irregolare", 'FORCE_HARMONIC', {
+        "wind_strength": radians(2.0), "wind_lean": 0.0, "wind_frequency": 0.25, "wind_wavelength": 25.0,
+        "wind_gust": 0.2, "wind_turbulence": 0.3, "wind_variation": 0.6}),
+    "BREEZE": ("Brezza", "Ondeggiamento leggero e regolare", 'FORCE_WIND', {
+        "wind_strength": radians(5.0), "wind_lean": 0.2, "wind_frequency": 0.35, "wind_wavelength": 18.0,
+        "wind_gust": 0.4, "wind_turbulence": 0.25, "wind_variation": 0.4}),
+    "MODERATE": ("Vento moderato", "Piega costante e onde ben visibili sul campo", 'FORCE_WIND', {
+        "wind_strength": radians(10.0), "wind_lean": 0.4, "wind_frequency": 0.5, "wind_wavelength": 14.0,
+        "wind_gust": 0.5, "wind_turbulence": 0.25, "wind_variation": 0.3}),
+    "GUSTY": ("Raffiche", "Calma alternata a colpi di vento che attraversano il campo", 'FORCE_TURBULENCE', {
+        "wind_strength": radians(14.0), "wind_lean": 0.3, "wind_frequency": 0.6, "wind_wavelength": 10.0,
+        "wind_gust": 0.9, "wind_turbulence": 0.35, "wind_variation": 0.3}),
+    "STORM": ("Tempesta", "Oggetti molto piegati, oscillazioni rapide e caotiche", 'FORCE_FORCE', {
+        "wind_strength": radians(24.0), "wind_lean": 0.6, "wind_frequency": 0.9, "wind_wavelength": 8.0,
+        "wind_gust": 0.8, "wind_turbulence": 0.5, "wind_variation": 0.2}),
+}
+
+
+def apply_wind_preset(obj, key, update=True):
+    p = WIND_PRESETS.get(key)
+    if p is None or not core.is_layer(obj):
+        return
+    L = obj.os_layer
+    with core.suspended():
+        for k, v in p[3].items():
+            setattr(L, k, v)
+        L.wind_use = True
+        if L.wind_preset != key:
+            L.wind_preset = key
+    if update:
+        core.on_prop_update(obj, bpy.context)
 
 
 def apply_transform_preset(item, key):

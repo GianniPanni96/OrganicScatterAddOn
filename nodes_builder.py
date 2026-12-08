@@ -19,7 +19,7 @@ import math
 
 import bpy
 
-SIG_VERSION = 12
+SIG_VERSION = 14
 MOD_DIST = "OS Distribuzione"
 MOD_INST = "OS Istanze"
 LENS_NODE = "D:lens"
@@ -699,6 +699,233 @@ def _wind_lines(b, sub, line, rot, s, lineh, wr):
     return sp.outputs[0]
 
 
+LEAF_FADE_IN = 0.4
+LEAF_FADE_OUT = 0.6
+LEAF_COLORS = 6
+# spostamento dei valori casuali a ogni ciclo di vita (frazioni irrazionali)
+LEAF_CYCLE_SHIFT = (0.6180339887, 0.4142135624, 0.7320508076)
+
+
+def _item_field(b, r_item, n_items, key):
+    """Valore del parametro per-oggetto ``key`` dell'oggetto scelto per il punto."""
+    v = 0.0
+    for i in reversed(range(n_items)):
+        k = "i%d_" % i
+        v = b.switch('FLOAT', b.compare('LESS_THAN', r_item, b.pf(k + "hi")), v, b.pf(k + key))
+    return v
+
+
+def _falling_leaves(b, sig, emit, r_item, rs, sbd):
+    """Foglie in volo, senza simulazione.
+
+    ``lf_n`` particelle fisse; ognuna rinasce ogni ``lf_life`` secondi con uno
+    sfasamento proprio. A ogni ciclo i valori casuali scorrono di una frazione
+    irrazionale: nuova chioma di partenza, nuova traiettoria. La posizione e'
+    funzione del solo tempo (deriva nel verso del vento + caduta + ondeggiamento),
+    quindi ogni frame si calcola da solo e lo scrubbing funziona.
+    Gli emettitori sono i punti dello scatter (tutti, prima del culling: la
+    scelta casuale non cambia se la camera si muove), all'altezza della chioma
+    dell'oggetto che vi e' istanziato, scalata come l'istanza.
+    """
+    n = sig["items"]
+    s = b.math('MULTIPLY', b.math('MULTIPLY_ADD', rs, _item_field(b, r_item, n, "srange"),
+                                  _item_field(b, r_item, n, "smin")), sbd)
+    lo = _item_field(b, r_item, n, "lf_lo")
+    dz = b.math('MULTIPLY', b.math('SUBTRACT', _item_field(b, r_item, n, "lf_hi"), lo), s)
+    em = b.delete(emit, b.compare('LESS_EQUAL', dz, 1e-4))
+    pz = b.separate_xyz(b.position())[2]
+    a = b.new('ShaderNodeCombineXYZ')
+    b.feed(a, "X", dz)
+    b.feed(a, "Y", b.math('MULTIPLY', _item_field(b, r_item, n, "lf_r"), s))
+    b.feed(a, "Z", pz)
+    em = b.store(em, "os_lf_a", 'FLOAT_VECTOR', a.outputs[0])
+    lift = b.new('ShaderNodeCombineXYZ')
+    b.feed(lift, "Z", b.math('MULTIPLY', lo, s))
+    sp = b.new('GeometryNodeSetPosition')
+    b.feed(sp, "Geometry", em)
+    b.feed(sp, "Offset", lift.outputs[0])
+    em = sp.outputs[0]
+    ds = b.new('GeometryNodeAttributeDomainSize')
+    ds.component = 'MESH'
+    b.feed(ds, "Geometry", em)
+    cnt = sout(ds, "Point Count")
+
+    pn = b.new('GeometryNodePoints')
+    b.feed(pn, "Count", b.pi("lf_n"))
+    parts = pn.outputs[0]
+
+    t = sout(b.new('GeometryNodeInputSceneTime'), "Seconds")
+    life = b.pf("lf_life")
+    tt = b.math('MULTIPLY_ADD', b.rand_float("seed_lfu"), life, t)
+    cyc = b.math('FLOOR', b.math('DIVIDE', tt, life))
+    age = b.math('SUBTRACT', tt, b.math('MULTIPLY', cyc, life))
+    shift = b.vmath('SCALE', LEAF_CYCLE_SHIFT, scale=cyc)
+
+    def rv(key, mn=(0.0, 0.0, 0.0), mx=(1.0, 1.0, 1.0)):
+        return b.separate_xyz(b.vmath('FRACTION', b.vmath('ADD', b.rand_vec(key, mn, mx), shift)))
+
+    ra, rb, rc = rv("seed_lfa"), rv("seed_lfb"), rv("seed_lfc")
+
+    def sample(field, dtype):
+        si = b.new('GeometryNodeSampleIndex')
+        si.data_type = dtype
+        si.domain = 'POINT'
+        b.feed(si, "Geometry", em)
+        b.feed(si, "Value", field)
+        idx = b.math('MINIMUM', b.math('FLOOR', b.math('MULTIPLY', ra[0], cnt)), b.math('SUBTRACT', cnt, 1.0))
+        b.feed(si, "Index", idx)
+        return sout(si, "Value")
+
+    ea = b.separate_xyz(sample(b.named_attr("os_lf_a", 'FLOAT_VECTOR')[0], 'FLOAT_VECTOR'))
+    parts = b.store(parts, "os_lf_g", 'FLOAT', ea[2])
+
+    # partenza: punto a caso nel cilindro della chioma
+    ang = b.math('MULTIPLY', ra[2], 2.0 * math.pi)
+    rad = b.math('MULTIPLY', b.math('SQRT', rb[0]), ea[1])
+    p0 = b.new('ShaderNodeCombineXYZ')
+    b.feed(p0, "X", b.math('MULTIPLY', b.math('COSINE', ang), rad))
+    b.feed(p0, "Y", b.math('MULTIPLY', b.math('SINE', ang), rad))
+    b.feed(p0, "Z", b.math('MULTIPLY', ra[1], ea[0]))
+    start = b.vmath('ADD', sample(b.position(), 'FLOAT_VECTOR'), p0.outputs[0])
+
+    ch = b.pf("lf_chaos")
+    vw = b.pf("lf_vw")
+    drift = b.math('MULTIPLY', vw, b.math('MULTIPLY_ADD', ch, b.math('SUBTRACT', rb[1], 0.5), 1.0))
+    lat = b.math('MULTIPLY', b.math('MULTIPLY', vw, b.math('MULTIPLY', ch, 0.6)),
+                 b.math('MULTIPLY_ADD', rb[2], 2.0, -1.0))
+    fall = b.math('MULTIPLY', b.pf("lf_fall"),
+                  b.math('MULTIPLY_ADD', b.math('MULTIPLY', ch, 0.5), b.math('SUBTRACT', rc[0], 0.5), 1.0))
+    amp = b.math('MULTIPLY_ADD', ch, 0.6, 0.1)
+    ws = b.math('MULTIPLY', b.math('MULTIPLY_ADD', rc[1], 0.7, 0.5), 2.0 * math.pi)
+    ph = b.math('MULTIPLY_ADD', ws, age, b.math('MULTIPLY', rc[1], 40.0))
+    sway = b.math('MULTIPLY', b.math('SINE', ph), amp)
+    bob = b.math('MULTIPLY', b.math('COSINE', b.math('MULTIPLY', ph, 1.3)), b.math('MULTIPLY', amp, 0.3))
+    along = b.vmath('SCALE', b.pv("w_dir"), scale=b.math('MULTIPLY', drift, age))
+    side = b.vmath('SCALE', b.pv("w_perp"), scale=b.math('MULTIPLY_ADD', lat, age, sway))
+    vz = b.new('ShaderNodeCombineXYZ')
+    b.feed(vz, "Z", b.math('SUBTRACT', bob, b.math('MULTIPLY', fall, age)))
+    pos = b.vmath('ADD', b.vmath('ADD', start, along), b.vmath('ADD', side, vz.outputs[0]))
+    spp = b.new('GeometryNodeSetPosition')
+    b.feed(spp, "Geometry", parts)
+    b.feed(spp, "Position", pos)
+    parts = spp.outputs[0]
+
+    # dimensione con comparsa/scomparsa morbida, rotazione che si avvita, colore
+    fade = b.math('MULTIPLY',
+                  b.math('MINIMUM', b.math('DIVIDE', age, LEAF_FADE_IN), 1.0),
+                  b.math('MINIMUM', b.math('DIVIDE', b.math('SUBTRACT', life, age), LEAF_FADE_OUT), 1.0))
+    rs_ = b.rand_float("seed_lfs")
+    size = b.math('MULTIPLY', b.math('MULTIPLY', b.pf("lf_size"), b.math('MULTIPLY_ADD', rs_, 0.6, 0.7)),
+                  b.math('MAXIMUM', fade, 0.0))
+    # le foglie a terra (o senza emettitori) restano con dimensione 0 invece di essere
+    # eliminate: con un numero di vertici costante Cycles aggiorna solo le posizioni,
+    # se cambia ricarica tutta la geometria della scena (secondi per frame)
+    dead = b.boolean('OR', b.compare('LESS_THAN', b.separate_xyz(b.position())[2], ea[2]),
+                     b.compare('LESS_THAN', cnt, 0.5))
+    size = b.switch('FLOAT', dead, size, 0.0)
+    parts = b.store(parts, "os_lf_s", 'FLOAT', size)
+    spin = b.vmath('SCALE', b.rand_vec("seed_lfspin", (-3.0, -3.0, -3.0), (3.0, 3.0, 3.0)),
+                   scale=b.math('MULTIPLY', age, b.math('MULTIPLY_ADD', ch, 2.5, 0.5)))
+    eul = b.vmath('ADD', b.rand_vec("seed_lfrot", (0.0, 0.0, 0.0), (6.2832, 6.2832, 6.2832)), spin)
+    parts = b.store(parts, "os_lf_rot", 'FLOAT_VECTOR', eul)
+    sw = b.new('GeometryNodeIndexSwitch')
+    sw.data_type = 'VECTOR'
+    while len([x for x in sw.inputs if x.name != "Index" and x.enabled and x.name]) < LEAF_COLORS:
+        sw.index_switch_items.new()
+    b.feed(sw, "Index", b.math('FLOOR', b.math('MULTIPLY', rc[2], b.pf("lf_ncol"))))
+    for j in range(LEAF_COLORS):
+        b.feed(sw, str(j), b.pv("lf_c%d" % j))
+    col = b.vmath('SCALE', sout(sw, "Output"), scale=b.math('MULTIPLY_ADD', rs_, 0.3, 0.85))
+    parts = b.store(parts, "os_leaf_col", 'FLOAT_VECTOR', col)
+
+    # foglia: rombo di 4 vertici (2 triangoli), lungo 1 e largo 0.55
+    leaf = b.new('GeometryNodeMeshCircle', fill_type='NGON')
+    b.feed(leaf, "Vertices", 4)
+    b.feed(leaf, "Radius", 0.5)
+    lt = b.new('GeometryNodeTransform')
+    b.feed(lt, "Geometry", sout(leaf, "Mesh"))
+    b.feed(lt, "Scale", (0.55, 1.0, 1.0))
+    sm = b.new('GeometryNodeSetMaterial')
+    b.feed(sm, "Geometry", lt.outputs[0])
+    b.bind_input("lf_mat", sm, "Material")
+    e2r = b.new('FunctionNodeEulerToRotation')
+    b.feed(e2r, "Euler", b.named_attr("os_lf_rot", 'FLOAT_VECTOR')[0])
+    iop = b.new('GeometryNodeInstanceOnPoints')
+    b.feed(iop, "Points", parts)
+    b.feed(iop, "Instance", sm.outputs[0])
+    b.feed(iop, "Rotation", e2r.outputs[0])
+    b.feed(iop, "Scale", b.named_attr("os_lf_s", 'FLOAT')[0])
+    # una sola mesh: migliaia di istanze di geometria generata costano molto a Cycles
+    # (decine di secondi per frame), qualche decina di migliaia di vertici quasi nulla
+    ri = b.new('GeometryNodeRealizeInstances')
+    b.feed(ri, "Geometry", iop.outputs[0])
+    return ri.outputs[0]
+
+
+# --------------------------------------------------------------------------
+# Fremito della chioma: modificatore sulle varianti delle mesh LOD
+# --------------------------------------------------------------------------
+
+FLUTTER_GROUP = "OS Flutter"
+FLUTTER_VERSION = 1
+FLUTTER_INPUTS = (
+    ("Fase", 'NodeSocketFloat', 0.0), ("Ampiezza", 'NodeSocketFloat', 0.2),
+    ("Base", 'NodeSocketFloat', 0.0), ("Altezza", 'NodeSocketFloat', 10.0),
+    ("Raggio", 'NodeSocketFloat', 4.0), ("Lunghezza onda", 'NodeSocketFloat', 2.0),
+    ("Frequenza", 'NodeSocketFloat', 0.9), ("Solo render", 'NodeSocketBool', False),
+    ("Asse", 'NodeSocketVector', (0.0, 0.0, 1.0)), ("Asse X", 'NodeSocketVector', (1.0, 0.0, 0.0)),
+    ("Asse Y", 'NodeSocketVector', (0.0, 1.0, 0.0)),
+)
+# direzioni (coordinate locali) e moltiplicatori di tempo/fase delle onde del fremito
+_FLUTTER_WAVES = (
+    ("x", (0.31, 0.83, 0.47), 1.0, 0.0, 1.0), ("x", (-0.77, 0.21, 0.6), 1.83, 1.3, 0.5),
+    ("y", (0.88, -0.29, 0.38), 1.13, 2.1, 1.0), ("y", (0.17, 0.69, -0.7), 2.07, 4.0, 0.5),
+    ("z", (0.55, 0.55, 0.62), 1.41, 0.7, 0.3),
+)
+
+
+def flutter_group():
+    """Fremito isotropo: somma di seni con fase spaziale (parti vicine della chioma
+    si muovono insieme), peso crescente con altezza e distanza dall'asse del tronco.
+    Tutto in coordinate locali della mesh: l'istanza poi ruota e scala come sempre."""
+    ng = bpy.data.node_groups.get(FLUTTER_GROUP)
+    if ng is not None and ng.get("os_flut_ver") == FLUTTER_VERSION:
+        return ng
+    if ng is None:
+        ng = bpy.data.node_groups.new(FLUTTER_GROUP, 'GeometryNodeTree')
+    b = Builder(ng, {})
+    b.reset()
+    for name, typ, dv in FLUTTER_INPUTS:
+        sk = ng.interface.new_socket(name, in_out='INPUT', socket_type=typ)
+        sk.default_value = dv
+    g = {name: b.gi.outputs[name] for name, _t, _d in FLUTTER_INPUTS}
+    p = b.position()
+    ax = b.vmath('DOT_PRODUCT', p, g["Asse"])
+    u = b.maprange(b.math('SUBTRACT', ax, g["Base"]), 0.0, g["Altezza"], 0.0, 1.0)
+    radial = b.vmath('SUBTRACT', p, b.vmath('SCALE', g["Asse"], scale=ax))
+    rr = b.math('MINIMUM', b.math('DIVIDE', b.vmath('LENGTH', radial), g["Raggio"]), 1.0)
+    w = b.math('MULTIPLY', b.math('MULTIPLY', u, u), b.math('MULTIPLY_ADD', rr, 0.65, 0.35))
+    kk = b.math('DIVIDE', 2.0 * math.pi, g["Lunghezza onda"])
+    t = sout(b.new('GeometryNodeInputSceneTime'), "Seconds")
+    tp = b.math('MULTIPLY_ADD', t, b.math('MULTIPLY', g["Frequenza"], 2.0 * math.pi), g["Fase"])
+    comp = {"x": None, "y": None, "z": None}
+    for axis, dirv, tf, phs, wt in _FLUTTER_WAVES:
+        sp = b.math('MULTIPLY', b.vmath('DOT_PRODUCT', p, dirv), kk)
+        wv = b.math('MULTIPLY', b.math('SINE', b.math('ADD', b.math('MULTIPLY_ADD', tp, tf, sp), phs)), wt)
+        comp[axis] = wv if comp[axis] is None else b.math('ADD', comp[axis], wv)
+    a = b.math('MULTIPLY', w, g["Ampiezza"])
+    off = b.vmath('ADD', b.vmath('ADD', b.vmath('SCALE', g["Asse X"], scale=b.math('MULTIPLY', comp["x"], a)),
+                                 b.vmath('SCALE', g["Asse Y"], scale=b.math('MULTIPLY', comp["y"], a))),
+                  b.vmath('SCALE', g["Asse"], scale=b.math('MULTIPLY', comp["z"], a)))
+    st = b.new('GeometryNodeSetPosition')
+    b.feed(st, "Geometry", b.gi.outputs[0])
+    b.feed(st, "Offset", off)
+    skip = b.boolean('AND', b.new('GeometryNodeIsViewport').outputs[0], g["Solo render"])
+    b.tree["os_flut_ver"] = FLUTTER_VERSION
+    b.finish(b.switch('GEOMETRY', skip, st.outputs[0], b.gi.outputs[0]))
+    return ng
+
+
 def build_inst(tree, P, sig):
     b = Builder(tree, P)
     b.reset()
@@ -809,6 +1036,16 @@ def build_inst(tree, P, sig):
         b.feed(ml, "Offset", (0.0, 0.0, 1.0 / LINE_SEGMENTS))
         line = ml.outputs[0]
 
+    nflut = int(sig.get("flut", 0))
+    flut_pick = None
+    if nflut > 1:
+        rn = b.new('FunctionNodeRandomValue')
+        rn.data_type = 'INT'
+        b.feed(rn, "Min", 0)
+        b.feed(rn, "Max", nflut - 1)
+        b.bind_input("seed_flut", rn, "Seed")
+        flut_pick = sout(rn, "Value")
+
     rest = pts
     item_out = []
     for i in range(sig["items"]):
@@ -825,9 +1062,14 @@ def build_inst(tree, P, sig):
             # riapplicano rotazione e scala (dell'oggetto stesso, o della sorgente
             # per LOD e proxy generati, la cui mesh e' nello spazio della sorgente)
             gi = b.obj_info(k + key, 'ORIGINAL', True)
+            g = sout(gi, "Geometry")
+            if nflut > 1 and key in ("src", "lod1", "lod2", "lod3"):
+                # varianti del fremito (stessa mesh, fase diversa): una per istanza con Pick Instance
+                g = b.join([g] + [sout(b.obj_info(k + key + "_f%d" % j, 'ORIGINAL', True), "Geometry")
+                                  for j in range(1, nflut)])
             xi = b.obj_info(k + key + "_xf", 'ORIGINAL', False)
             tg = b.new('GeometryNodeTransform')
-            b.feed(tg, "Geometry", sout(gi, "Geometry"))
+            b.feed(tg, "Geometry", g)
             b.feed(tg, "Rotation", sout(xi, "Rotation"))
             b.feed(tg, "Scale", sout(xi, "Scale"))
             return tg.outputs[0]
@@ -905,6 +1147,9 @@ def build_inst(tree, P, sig):
             b.feed(iop, "Instance", geos[lv])
             b.feed(iop, "Rotation", rot_obj)
             b.feed(iop, "Scale", sv)
+            if flut_pick is not None and lv < 4:
+                b.feed(iop, "Pick Instance", True)
+                b.feed(iop, "Instance Index", flut_pick)
             iops.append(iop.outputs[0])
 
         # vista dell'atlas: azimut della camera nello spazio dell'istanza
@@ -971,6 +1216,8 @@ def build_inst(tree, P, sig):
         item_out.append(out)
 
     inst = b.join(item_out) if item_out else b.join([])
+    if sig.get("leaves"):
+        inst = b.join([inst, _falling_leaves(b, sig, geo_in, r_item, rs, sbd)])
     m2p = b.new('GeometryNodeMeshToPoints')
     b.feed(m2p, "Mesh", pts)
     b.feed(m2p, "Radius", 0.06)

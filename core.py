@@ -357,6 +357,8 @@ def inst_params(obj, L, scene):
         "occl": bool(L.occlusion_cull and cam is not None),
         "wind": bool(L.wind_use),
         "lines": L.display_mode == 'LINES',
+        "flut": int(L.flutter_variants) if (L.wind_use and L.flutter_use) else 0,
+        "leaves": bool(L.wind_use and L.leaves_use),
         "follow": is_following(L),
         "surf": L.surface_mode,
     }
@@ -422,9 +424,17 @@ def inst_params(obj, L, scene):
             "w_a": s * (1.0 - lean), "w_b": s * lean,
             "w_om3": om * 2.7, "w_c": s * float(L.wind_turbulence),
         })
+    if sig["flut"] > 1:
+        P["seed_flut"] = seed + 43
+    if sig["leaves"]:
+        P.update(leaf_params(L, seed))
     if sig["follow"] or sig["occl"]:
         P.update(surface_params(L))
     P["bb_dist"] = float(L.bb_distance) if cam is not None else BIG
+
+    # livelli LOD con zona vuota (es. LOD1 da 0 m): niente varianti del fremito
+    dz = [0.0, P["d1"], P["d2"], P["d3"], BIG]
+    flut_skip = {key for i, key in enumerate(("src", "lod1", "lod2", "lod3")) if dz[i + 1] - dz[i] < 0.05}
 
     valid = _valid_items(L)
     total = sum(it.weight for it in valid)
@@ -480,6 +490,11 @@ def inst_params(obj, L, scene):
         if sig["occl"]:
             # altezza massima dell'istanza (per eccesso): punto di controllo in cima
             P[k + "occh"] = float(max(src.dimensions) * smax * (1.0 + j)) if src is not None else 0.0
+        if sig["leaves"]:
+            lo, hi, rad = crown_span(it, P[k + "lod3"], P[k + "lod3_xf"]) if src is not None else (0.0, 0.0, 0.0)
+            P[k + "lf_lo"], P[k + "lf_hi"], P[k + "lf_r"] = lo, hi, rad
+        if sig["flut"]:
+            _flutter_item(obj, L, scene, it, k, P, sig["flut"], flut_skip)
     return sig, P
 
 
@@ -515,9 +530,11 @@ def update_layer(obj, scene=None, force=False):
     if has_surface:
         dsig, dP = dist_params(obj, L, scene)
         NB.apply(md.node_group, dsig, dP, NB.build_dist, force)
+    _flut_keep[_layer_uid(obj)] = set()
     isig, iP = inst_params(obj, L, scene)
     NB.apply(mi.node_group, isig, iP, NB.build_inst, force)
     NB.ensure_lens_driver(mi.node_group, active_camera(L, scene))
+    flutter_cleanup(obj)
 
     want = not L.frozen and has_surface
     if md.show_viewport != want:
@@ -706,6 +723,8 @@ def create_layer(context, surface, collection, name=None, surface_collection=Non
 
 def remove_layer(context, obj):
     scene = context.scene
+    _flut_keep[_layer_uid(obj)] = set()
+    flutter_cleanup(obj)
     trees = [m.node_group for m in obj.modifiers if m.type == 'NODES' and m.node_group]
     me = obj.data
     bpy.data.objects.remove(obj, do_unlink=True)
@@ -783,3 +802,386 @@ def unfreeze(context, obj):
         L.frozen = False
         L.anchored = False
     update_layer(obj, context.scene)
+
+
+# ==========================================================================
+# Vento: fremito della chioma (varianti delle mesh LOD)
+# ==========================================================================
+#
+# Le istanze restano istanze: il fremito deforma le mesh sorgente, condivise da
+# tutti gli oggetti dello stesso tipo. Per non toccare gli originali (e per
+# avere piu' fasi) ogni LOD usato dal layer ha K copie collegate (stessa mesh)
+# con il modificatore "OS Flutter"; l'albero delle istanze ne sceglie una a caso
+# per punto. Le copie appartengono al layer (os_flut_layer = uid del layer).
+
+FLUTTER_COLLECTION = "OS Flutter Library"
+FLUTTER_MOD = "OS Flutter"
+_flut_keep = {}
+
+
+def _layer_uid(obj):
+    L = obj.os_layer
+    taken = {o.os_layer.flutter_uid for o in bpy.data.objects if o != obj and is_layer(o)}
+    uid = int(L.flutter_uid)
+    if uid == 0 or uid in taken:
+        rng = random.Random(zlib.crc32(obj.name.encode()))
+        uid = rng.randint(1, 2 ** 30)
+        while uid in taken:
+            uid = rng.randint(1, 2 ** 30)
+        L.flutter_uid = uid
+    return uid
+
+
+def _set_mod_input(md, ident, val):
+    """Input del modificatore Geometry Nodes: IDProperty fino a 4.x, properties.inputs in 5.x."""
+    try:
+        cur = md[ident]
+    except KeyError:
+        md[ident] = val
+        md.id_data.update_tag()
+        return
+    except TypeError:
+        sock = getattr(md.properties.inputs, ident)
+        cur = sock.value
+        if not NB._same(tuple(cur) if hasattr(cur, "__len__") else cur, val):
+            sock.value = val
+        return
+    if not NB._same(tuple(cur) if hasattr(cur, "__len__") else cur, val):
+        # la scrittura dell'IDProperty non avvisa il depsgraph
+        md[ident] = val
+        md.id_data.update_tag()
+
+
+def _base_mods(o):
+    return [(m.name, m.type) for m in o.modifiers if m.name != FLUTTER_MOD]
+
+
+def _flutter_variant(base, uid, j, scene):
+    for o in bpy.data.objects:
+        if o.get("os_flut_layer") == uid and o.get("os_flut_src") == base.name and o.get("os_flut_idx") == j:
+            if o.type == base.type and _base_mods(o) == _base_mods(base):
+                if o.data != base.data:
+                    o.data = base.data
+                return o
+            bpy.data.objects.remove(o, do_unlink=True)
+            break
+    o = base.copy()
+    o.name = "%s~fl%d" % (base.name, j)
+    o.parent = None
+    for m in [m for m in o.modifiers if m.name == FLUTTER_MOD]:
+        o.modifiers.remove(m)
+    for key in ("os_generated",):
+        if key in o:
+            del o[key]
+    o["os_flut_layer"], o["os_flut_src"], o["os_flut_idx"] = uid, base.name, j
+    _child_collection(scene, FLUTTER_COLLECTION, hide=True).objects.link(o)
+    return o
+
+
+def _flutter_geometry(base, xf):
+    """Asse del tronco nello spazio della mesh (la Z del mondo riportata indietro dalla
+    rotazione della sorgente), base, altezza e raggio della chioma lungo quell'asse."""
+    q = (xf or base).matrix_world.to_quaternion()
+    up = (q.inverted() @ Vector((0.0, 0.0, 1.0))).normalized()
+    e1 = up.orthogonal().normalized()
+    e2 = up.cross(e1).normalized()
+    cs = [Vector(c) for c in base.bound_box]
+    hs = [c.dot(up) for c in cs]
+    rad = max((c - up * c.dot(up)).length for c in cs) * 0.75
+    return up, e1, e2, min(hs), max(max(hs) - min(hs), 1e-4), max(rad, 1e-4)
+
+
+def _flutter_item(obj, L, scene, it, k, P, nv, skip=()):
+    """Sostituisce gli oggetti LOD dell'item con le varianti del fremito e ne aggiorna gli input."""
+    resp = float(it.wind_response)
+    uid = _layer_uid(obj)
+    keep = _flut_keep.setdefault(uid, set())
+    ng = NB.flutter_group()
+    ids = {i.name: i.identifier for i in ng.interface.items_tree if getattr(i, "in_out", None) == 'INPUT'}
+    smin, smax = sorted((it.scale_min, it.scale_max))
+    done = {}
+    for key in ("src", "lod1", "lod2", "lod3"):
+        base = P[k + key]
+        ok = base is not None and base.type == 'MESH' and resp > 0.0 and key not in skip
+        if not ok:
+            for j in range(1, nv):
+                P[k + key + "_f%d" % j] = base
+            continue
+        if base.name not in done:
+            xf = P[k + key + "_xf"]
+            up, e1, e2, b0, h, rad = _flutter_geometry(base, xf)
+            sc = max((xf or base).matrix_world.to_scale()) * (smin + smax) * 0.5
+            variants = []
+            for j in range(nv):
+                o = _flutter_variant(base, uid, j, scene)
+                keep.add(o.name)
+                md = o.modifiers.get(FLUTTER_MOD)
+                if md is None or md.type != 'NODES':
+                    md = o.modifiers.new(FLUTTER_MOD, 'NODES')
+                if md.node_group != ng:
+                    md.node_group = ng
+                vals = {
+                    "Fase": j * 2.0 * math.pi / nv + 0.37 * j,
+                    "Ampiezza": float(L.flutter_amount) / 100.0 * h * resp,
+                    "Base": b0, "Altezza": h, "Raggio": rad,
+                    "Lunghezza onda": float(L.flutter_size) / max(sc, 1e-4),
+                    "Frequenza": float(L.flutter_frequency),
+                    "Solo render": bool(L.flutter_render_only),
+                    "Asse": tuple(up), "Asse X": tuple(e1), "Asse Y": tuple(e2),
+                }
+                for name, v in vals.items():
+                    _set_mod_input(md, ids[name], v)
+                variants.append(o)
+            done[base.name] = variants
+        variants = done[base.name]
+        P[k + key] = variants[0]
+        for j in range(1, nv):
+            P[k + key + "_f%d" % j] = variants[j]
+
+
+def flutter_cleanup(obj):
+    """Elimina le varianti del layer non piu' usate dall'ultimo aggiornamento."""
+    uid = obj.os_layer.flutter_uid
+    if not uid:
+        return
+    keep = _flut_keep.get(uid, set())
+    for o in [o for o in bpy.data.objects if o.get("os_flut_layer") == uid and o.name not in keep]:
+        bpy.data.objects.remove(o, do_unlink=True)
+
+
+# ==========================================================================
+# Vento: foglie in volo
+# ==========================================================================
+
+LEAF_MATERIAL = "OS Leaf"
+LEAF_MAX = 100000
+_LEAF_WORDS = ("leaf", "leave", "foglia", "foglie", "foliage", "blatt", "laub", "feuill", "hoja", "needle",
+               "aghi", "canopy", "chioma")
+_NOT_COLOR = ("normal", "nrm", "nor_", "_nor", "rough", "spec", "disp", "height", "bump", "opac", "alpha",
+              "mask", "_ao", "ao_", "occlu", "metal", "gloss", "transl", "trans_")
+_crown_cache = {}
+
+
+def leaf_material():
+    mat = bpy.data.materials.get(LEAF_MATERIAL)
+    if mat is not None:
+        # fino alla 1.8.0 di sviluppo le foglie erano istanze: colore dall'istanziatore
+        for n in (mat.node_tree.nodes if mat.node_tree else ()):
+            if n.type == 'ATTRIBUTE' and n.attribute_name == "os_leaf_col" and n.attribute_type != 'GEOMETRY':
+                n.attribute_type = 'GEOMETRY'
+        return mat
+    mat = bpy.data.materials.new(LEAF_MATERIAL)
+    try:
+        mat.use_nodes = True
+    except Exception:
+        pass
+    mat.diffuse_color = (0.45, 0.3, 0.05, 1.0)
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new('ShaderNodeOutputMaterial')
+    att = nt.nodes.new('ShaderNodeAttribute')
+    att.attribute_type = 'GEOMETRY'
+    att.attribute_name = "os_leaf_col"
+    dif = nt.nodes.new('ShaderNodeBsdfDiffuse')
+    tra = nt.nodes.new('ShaderNodeBsdfTranslucent')
+    mix = nt.nodes.new('ShaderNodeMixShader')
+    mix.inputs[0].default_value = 0.35
+    nt.links.new(att.outputs["Color"], dif.inputs["Color"])
+    nt.links.new(att.outputs["Color"], tra.inputs["Color"])
+    nt.links.new(dif.outputs[0], mix.inputs[1])
+    nt.links.new(tra.outputs[0], mix.inputs[2])
+    nt.links.new(mix.outputs[0], out.inputs[0])
+    att.location, dif.location, tra.location, mix.location, out.location = \
+        (-500, 0), (-250, 80), (-250, -80), (-40, 0), (160, 0)
+    return mat
+
+
+def _is_leaf_material(mat):
+    if mat is None:
+        return False
+    name = mat.name.lower()
+    if any(w in name for w in _LEAF_WORDS):
+        return True
+    nt = mat.node_tree if getattr(mat, "use_nodes", True) else None
+    if nt is None:
+        return False
+    for n in nt.nodes:
+        if n.type == 'BSDF_PRINCIPLED':
+            a = n.inputs.get("Alpha")
+            if a is not None and a.is_linked:
+                return True
+    return False
+
+
+def _leaf_slots(obj):
+    return [i for i, ms in enumerate(obj.material_slots) if _is_leaf_material(ms.material)]
+
+
+def crown_span(it, low_obj, xf):
+    """(quota minima, quota massima, raggio) della chioma a scala 1, nello spazio del mondo
+    dell'oggetto non ruotato: facce con materiale foglia se ci sono, altrimenti la parte
+    alta della mesh. Usa il LOD piu' leggero."""
+    import numpy as np
+    o = low_obj if (low_obj is not None and low_obj.type == 'MESH') else it.obj
+    if o is None or o.type != 'MESH' or not o.data.vertices:
+        return 0.0, 0.0, 0.0
+    if float(it.wind_response) <= 0.0:
+        return 0.0, 0.0, 0.0
+    me = o.data
+    m = (xf or o).matrix_world.to_3x3()
+    key = (me.name, len(me.vertices), tuple(round(x, 5) for r in m for x in r))
+    if key in _crown_cache:
+        return _crown_cache[key]
+    nv = len(me.vertices)
+    co = np.empty(nv * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    leaf = _leaf_slots(o)
+    sel = None
+    if leaf and len(me.polygons):
+        mi = np.empty(len(me.polygons), dtype=np.int32)
+        me.polygons.foreach_get("material_index", mi)
+        lp = np.isin(mi, leaf)
+        if lp.any():
+            lt = np.empty(len(me.polygons), dtype=np.int32)
+            me.polygons.foreach_get("loop_total", lt)
+            lv = np.empty(len(me.loops), dtype=np.int32)
+            me.loops.foreach_get("vertex_index", lv)
+            mask = np.repeat(lp, lt)
+            sel = np.unique(lv[mask])
+    pts = co if sel is None else co[sel]
+    if len(pts) > 20000:
+        pts = pts[np.random.default_rng(1).choice(len(pts), 20000, replace=False)]
+    w = pts @ np.array(m, dtype=np.float32).T
+    z = w[:, 2]
+    if sel is None:
+        zmin, zmax = float(np.min(co @ np.array(m, dtype=np.float32).T, axis=0)[2]), float(z.max())
+        lo, hi = zmin + 0.45 * (zmax - zmin), zmin + 0.95 * (zmax - zmin)
+    else:
+        lo, hi = float(np.percentile(z, 10)), float(np.percentile(z, 95))
+    rad = float(np.percentile(np.hypot(w[:, 0], w[:, 1]), 80)) * 0.8
+    res = (lo, max(hi, lo + 1e-3), rad)
+    _crown_cache[key] = res
+    return res
+
+
+def leaf_params(L, seed):
+    n = int(min(math.ceil(max(L.leaves_rate, 0.0) * L.leaves_lifetime), LEAF_MAX))
+    a = float(L.wind_direction)
+    ncol = max(1, min(int(L.leaf_ncol) or 6, 6))
+    P = {
+        "lf_n": n, "lf_life": max(float(L.leaves_lifetime), 0.1), "lf_size": float(L.leaves_size),
+        "lf_chaos": float(L.leaves_chaos), "lf_fall": float(L.leaves_fall),
+        # deriva orizzontale: ~2.4 m/s a 8 gradi di intensita', ~6 m/s a 24
+        "lf_vw": (0.6 + 0.22 * math.degrees(L.wind_strength)) * float(L.leaves_drift),
+        "lf_ncol": float(ncol), "lf_mat": leaf_material(),
+        "w_dir": (math.cos(a), math.sin(a), 0.0), "w_perp": (-math.sin(a), math.cos(a), 0.0),
+    }
+    for j in range(6):
+        P["lf_c%d" % j] = tuple(getattr(L, "leaf_col%d" % min(j, ncol - 1)))
+    for i, key in enumerate(("seed_lfu", "seed_lfa", "seed_lfb", "seed_lfc", "seed_lfs", "seed_lfspin",
+                             "seed_lfrot")):
+        P[key] = seed + 51 + i
+    return P
+
+
+def _srgb_to_linear(c):
+    import numpy as np
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def _material_colors(mat):
+    """Pixel (lineari) delle texture colore del materiale foglia, o il Base Color."""
+    import numpy as np
+    out = []
+    nt = mat.node_tree if mat and getattr(mat, "use_nodes", True) else None
+    if nt is None:
+        return out
+    for n in nt.nodes:
+        if n.type != 'TEX_IMAGE' or n.image is None:
+            continue
+        img = n.image
+        if any(w in (img.name + " " + img.filepath).lower() for w in _NOT_COLOR):
+            continue
+        if img.colorspace_settings.name.lower() in ("non-color", "raw", "linear"):
+            continue
+        try:
+            if not img.has_data:
+                img.reload()
+            tmp = img.copy()
+            try:
+                tmp.scale(48, 48)
+                px = np.empty(48 * 48 * 4, dtype=np.float32)
+                tmp.pixels.foreach_get(px)
+            finally:
+                bpy.data.images.remove(tmp)
+        except Exception:
+            continue
+        px = px.reshape(-1, 4)
+        px = px[(px[:, 3] > 0.5) & (px[:, :3].max(axis=1) > 0.04)]
+        if len(px):
+            rgb = px[:, :3]
+            if not img.is_float:
+                rgb = _srgb_to_linear(rgb)
+            out.append(rgb)
+    if not out:
+        for n in nt.nodes:
+            if n.type == 'BSDF_PRINCIPLED':
+                bc = n.inputs.get("Base Color")
+                if bc is not None and not bc.is_linked:
+                    out.append(np.array([bc.default_value[:3]], dtype=np.float32))
+    return out
+
+
+def sample_leaf_colors(obj):
+    """Palette di 6 colori (k-means) dai materiali foglia degli oggetti del layer.
+    Ritorna il numero di colori trovati (0 = palette di default invariata)."""
+    import numpy as np
+    L = obj.os_layer
+    mats = set()
+    for it in L.items:
+        if it.obj is None or not it.enabled or it.wind_response <= 0.0:
+            continue
+        for ms in it.obj.material_slots:
+            if _is_leaf_material(ms.material):
+                mats.add(ms.material)
+    data = []
+    for m in sorted(mats, key=lambda m: m.name):
+        data.extend(_material_colors(m))
+    if not data:
+        return 0
+    x = np.concatenate(data).astype(np.float32)
+    rng = np.random.default_rng(7)
+    if len(x) > 6000:
+        x = x[rng.choice(len(x), 6000, replace=False)]
+    k = min(6, len(x))
+    cen = x[rng.choice(len(x), k, replace=False)]
+    for _ in range(12):
+        lab = np.argmin(((x[:, None, :] - cen[None, :, :]) ** 2).sum(-1), axis=1)
+        for j in range(k):
+            if (lab == j).any():
+                cen[j] = x[lab == j].mean(axis=0)
+    cnt = np.bincount(lab, minlength=k).astype(np.float64)
+    # centri quasi uguali fusi, colori rari (bordi sfumati della texture) scartati
+    groups = []
+    for j in np.argsort(-cnt):
+        for g in groups:
+            if np.abs(cen[g[0]] - cen[j]).max() < 0.03:
+                g.append(j)
+                break
+        else:
+            groups.append([j])
+    cols = [(cnt[g].sum(), (cen[g] * cnt[g, None]).sum(0) / max(cnt[g].sum(), 1.0)) for g in groups]
+    cols = [c for c in cols if c[0] >= 0.05 * len(x)] or cols[:1]
+    # i 6 posti della palette divisi in proporzione all'area di ogni colore:
+    # le foglie scelgono un posto a caso, quindi i colori escono con la stessa frequenza
+    tot = sum(c[0] for c in cols)
+    slots = [max(1, int(round(6 * c[0] / tot))) for c in cols] if len(cols) > 1 else [1]
+    while sum(slots) > 6:
+        slots[slots.index(max(slots))] -= 1
+    pal = [c[1] for c, s in zip(cols, slots) for _ in range(s)]
+    with suspended():
+        for j in range(6):
+            setattr(L, "leaf_col%d" % j, tuple(float(min(max(v, 0.0), 1.0)) for v in pal[j % len(pal)]))
+        L.leaf_ncol = len(pal)
+    return len(cols)

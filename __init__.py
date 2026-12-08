@@ -5,7 +5,7 @@ bl_info = {
     "name": "Organic Scatter",
     "description": "Scatter con pattern naturali, LOD per distanza dalla camera e placeholder per una viewport reattiva",
     "author": "Organic Scatter",
-    "version": (1, 7, 0),
+    "version": (1, 8, 0),
     "blender": (4, 2, 0),
     "location": "Vista 3D > Sidebar (N) > Scatter",
     "category": "Object",

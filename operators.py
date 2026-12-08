@@ -141,6 +141,7 @@ class OS_OT_layer_duplicate(_LayerOp, Operator):
             new.os_layer.seed = random.randint(0, 9999)
             new.os_layer.frozen = False
             new.os_layer.anchored = False
+            new.os_layer.flutter_uid = 0
         core.sync_refs(context.scene)
         S = context.scene.os_settings
         for i, r in enumerate(S.layer_refs):
@@ -597,7 +598,25 @@ class OS_OT_freeze(_LayerOp, Operator):
         return {'FINISHED'}
 
 
+class OS_OT_sample_leaf_colors(_LayerOp, Operator):
+    bl_idname = "oscatter.sample_leaf_colors"
+    bl_label = "Campiona colori"
+    bl_description = ("Ricava i colori delle foglie in volo dalle texture dei materiali foglia degli oggetti "
+                      "(materiali con 'leaf/foglia' nel nome o con trasparenza)")
+
+    def execute(self, context):
+        obj = _layer(context)
+        n = core.sample_leaf_colors(obj)
+        if n == 0:
+            self.report({'WARNING'}, "Nessun materiale foglia con colori leggibili: palette invariata")
+            return {'CANCELLED'}
+        core.on_prop_update(obj, context)
+        self.report({'INFO'}, "%d colori campionati" % n)
+        return {'FINISHED'}
+
+
 classes = (
+    OS_OT_sample_leaf_colors,
     OS_OT_layer_add, OS_OT_layer_remove, OS_OT_layer_duplicate, OS_OT_refresh, OS_OT_select,
     OS_OT_items_sync, OS_OT_item_add_selected, OS_OT_item_remove, OS_OT_item_copy_to_all,
     OS_OT_transform_preset, OS_OT_density_preset, OS_OT_randomize_seed, OS_OT_paint_mask,

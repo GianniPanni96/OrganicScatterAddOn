@@ -26,9 +26,10 @@ def _poll_surface(self, obj):
 
 def _poll_surface_coll(self, coll):
     """Niente collezioni con layer di scatter dentro (dipendenza circolare) o la libreria LOD."""
-    if coll.name.startswith("OS LOD Library"):
+    if coll.name.startswith(("OS LOD Library", "OS Flutter Library")):
         return False
-    return not any(o.os_layer.is_scatter or o.get("os_generated") for o in coll.all_objects)
+    return not any(o.os_layer.is_scatter or o.get("os_generated") or o.get("os_flut_layer")
+                   for o in coll.all_objects)
 
 
 SURFACE_MODES = [
@@ -91,6 +92,15 @@ def _wind_preset_items(self, context):
 def _wind_preset_update(self, context):
     from . import presets
     presets.apply_wind_preset(self.id_data, self.wind_preset)
+
+
+def _leaves_use_update(self, context):
+    """Alla prima attivazione campiona i colori dalle foglie degli oggetti."""
+    from . import core
+    if self.leaves_use and self.leaf_ncol == 0:
+        with core.suspended():
+            core.sample_leaf_colors(self.id_data)
+    core.on_prop_update(self.id_data, context)
 
 
 # ==========================================================================
@@ -390,6 +400,61 @@ class OS_Layer(PropertyGroup):
                                    description="Oscillazione laterale veloce e indipendente per ogni oggetto")
     wind_variation: FloatProperty(name="Variazione", default=0.3, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
                                   description="Sfasamento casuale tra oggetti vicini: 0 = si muovono all'unisono")
+
+    # ---------------- vento: fremito della chioma
+    flutter_use: BoolProperty(name="Fremito chioma", default=True, update=_upd,
+                              description="Muove chioma e rami (deformazione condivisa delle mesh LOD, non delle "
+                                          "istanze): costo indipendente dal numero di oggetti")
+    flutter_amount: FloatProperty(name="Ampiezza", default=2.2, min=0.0, soft_max=10.0, max=30.0,
+                                  subtype='PERCENTAGE', precision=1, update=_upd,
+                                  description="Spostamento massimo in cima alla chioma, sul bordo, in percentuale "
+                                              "dell'altezza dell'oggetto. Tronco e base restano fermi")
+    flutter_frequency: FloatProperty(name="Frequenza", default=0.9, min=0.0, soft_max=4.0, precision=2,
+                                     update=_upd, description="Oscillazioni al secondo del fremito")
+    flutter_size: FloatProperty(name="Dimensione rami", default=2.2, min=0.05, soft_max=10.0, unit='LENGTH',
+                                update=_upd,
+                                description="Parti della chioma piu' vicine di questa distanza si muovono insieme: "
+                                            "piccola = foglie, grande = rami interi")
+    flutter_variants: IntProperty(name="Varianti", default=2, min=1, max=4, update=_upd,
+                                  description="Copie della mesh con fase diversa, assegnate a caso: evitano che gli "
+                                              "oggetti uguali si muovano all'unisono. Ogni variante aggiunge memoria "
+                                              "e tempo di preparazione del render")
+    flutter_render_only: BoolProperty(name="Solo in render", default=False, update=_upd,
+                                      description="In viewport le mesh restano ferme (nessun costo)")
+    flutter_uid: IntProperty(options={'HIDDEN'})
+
+    # ---------------- vento: foglie in volo
+    leaves_use: BoolProperty(name="Foglie in volo", default=False, update=_leaves_use_update,
+                             description="Foglie che si staccano dalle chiome e volano nel verso del vento. "
+                                         "Movimento calcolato, senza simulazione: nessuna cache, ogni frame "
+                                         "e' indipendente")
+    leaves_rate: FloatProperty(name="Quantita'", default=30.0, min=0.0, soft_max=500.0, update=_upd,
+                               description="Foglie emesse al secondo su tutto il layer")
+    leaves_lifetime: FloatProperty(name="Durata", default=8.0, min=0.1, soft_max=60.0, precision=1, update=_upd,
+                                   description="Secondi di volo di ogni foglia (sparisce prima se tocca terra)")
+    leaves_size: FloatProperty(name="Dimensione", default=0.08, min=0.001, soft_max=1.0, unit='LENGTH', update=_upd,
+                               description="Lunghezza media di una foglia")
+    leaves_chaos: FloatProperty(name="Caoticita'", default=0.5, min=0.0, max=1.0, subtype='FACTOR', update=_upd,
+                                description="Deviazione dalla direzione del vento, ondeggiamento e rotazione delle "
+                                            "foglie")
+    leaves_drift: FloatProperty(name="Trascinamento", default=1.0, min=0.0, soft_max=3.0, subtype='FACTOR',
+                                update=_upd,
+                                description="Velocita' orizzontale rispetto a quella data dall'intensita' del vento")
+    leaves_fall: FloatProperty(name="Caduta", default=0.9, min=0.0, soft_max=5.0, unit='VELOCITY', update=_upd,
+                               description="Velocita' di discesa")
+    leaf_ncol: IntProperty(default=0, min=0, max=6, options={'HIDDEN'})
+    leaf_col0: FloatVectorProperty(name="Colore 1", subtype='COLOR', size=3, min=0.0, max=1.0,
+                                   default=(0.20, 0.32, 0.06), update=_upd)
+    leaf_col1: FloatVectorProperty(name="Colore 2", subtype='COLOR', size=3, min=0.0, max=1.0,
+                                   default=(0.45, 0.30, 0.04), update=_upd)
+    leaf_col2: FloatVectorProperty(name="Colore 3", subtype='COLOR', size=3, min=0.0, max=1.0,
+                                   default=(0.55, 0.12, 0.02), update=_upd)
+    leaf_col3: FloatVectorProperty(name="Colore 4", subtype='COLOR', size=3, min=0.0, max=1.0,
+                                   default=(0.30, 0.18, 0.05), update=_upd)
+    leaf_col4: FloatVectorProperty(name="Colore 5", subtype='COLOR', size=3, min=0.0, max=1.0,
+                                   default=(0.12, 0.20, 0.04), update=_upd)
+    leaf_col5: FloatVectorProperty(name="Colore 6", subtype='COLOR', size=3, min=0.0, max=1.0,
+                                   default=(0.60, 0.40, 0.08), update=_upd)
 
     # ---------------- viewport
     display_mode: EnumProperty(name="Viewport", items=DISPLAY_MODES, default='HYBRID', update=_upd)

@@ -678,6 +678,46 @@ class OS_PT_wind(_Sub, Panel):
         wrap(lay, context, "Avvia la riproduzione dell'animazione per vedere il movimento. La 'Risposta al vento' "
                            "di ogni oggetto (pannello Oggetti) lo rende piu' rigido o piu' flessibile.", 'INFO')
 
+        box = lay.box()
+        box.active = L.wind_use
+        box.prop(L, "flutter_use", icon='OUTLINER_OB_FORCE_FIELD')
+        col = box.column()
+        col.use_property_split = True
+        col.use_property_decorate = False
+        col.active = L.wind_use and L.flutter_use
+        col.prop(L, "flutter_amount", slider=True)
+        col.prop(L, "flutter_frequency")
+        col.prop(L, "flutter_size")
+        col.prop(L, "flutter_variants")
+        col.prop(L, "flutter_render_only")
+        if L.flutter_use:
+            wrap(box, context, "Deforma chioma e rami delle mesh LOD (le linee vento non lo mostrano: usa "
+                               "la viewport LOD o un render). Si regola anche dopo aver generato i LOD.", 'INFO')
+
+        box = lay.box()
+        box.active = L.wind_use
+        box.prop(L, "leaves_use", icon='OUTLINER_OB_POINTCLOUD')
+        col = box.column()
+        col.use_property_split = True
+        col.use_property_decorate = False
+        col.active = L.wind_use and L.leaves_use
+        col.prop(L, "leaves_rate")
+        col.prop(L, "leaves_lifetime")
+        col.prop(L, "leaves_size")
+        col.prop(L, "leaves_chaos", slider=True)
+        col.prop(L, "leaves_drift", slider=True)
+        col.prop(L, "leaves_fall")
+        n = max(1, min(L.leaf_ncol or 6, 6))
+        r = col.row(align=True)
+        r.use_property_split = False
+        for j in range(n):
+            r.prop(L, "leaf_col%d" % j, text="")
+        r.operator("oscatter.sample_leaf_colors", text="", icon='EYEDROPPER')
+        if L.leaves_use:
+            alive = min(int(L.leaves_rate * L.leaves_lifetime + 0.999), core.LEAF_MAX)
+            wrap(box, context, "%d foglie in volo al massimo. Partono dalle chiome (altezza calcolata dalle "
+                               "foglie degli oggetti) e seguono la direzione del vento." % alive, 'INFO')
+
 
 classes = (OS_UL_layers, OS_UL_items, OS_MT_transform_presets, OS_PT_main, OS_PT_items,
            OS_PT_distribution, OS_PT_masks, OS_PT_lod, OS_PT_camera, OS_PT_wind, OS_PT_viewport)

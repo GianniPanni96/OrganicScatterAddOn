@@ -113,23 +113,28 @@ TRANSFORM_PRESETS = {
 
 
 # Vento: intensita' (angolo), piega costante, frequenza (Hz), dimensione onde (m),
-# raffiche, turbolenza, variazione
+# raffiche, turbolenza, variazione; fremito chioma: ampiezza (% altezza), frequenza (Hz)
 WIND_PRESETS = {
     "CALM": ("Aria calma", "Movimento appena percettibile, lento e irregolare", 'FORCE_HARMONIC', {
         "wind_strength": radians(2.0), "wind_lean": 0.0, "wind_frequency": 0.25, "wind_wavelength": 25.0,
-        "wind_gust": 0.2, "wind_turbulence": 0.3, "wind_variation": 0.6}),
+        "wind_gust": 0.2, "wind_turbulence": 0.3, "wind_variation": 0.6,
+        "flutter_amount": 1.1, "flutter_frequency": 0.7}),
     "BREEZE": ("Brezza", "Ondeggiamento leggero e regolare", 'FORCE_WIND', {
         "wind_strength": radians(5.0), "wind_lean": 0.2, "wind_frequency": 0.35, "wind_wavelength": 18.0,
-        "wind_gust": 0.4, "wind_turbulence": 0.25, "wind_variation": 0.4}),
+        "wind_gust": 0.4, "wind_turbulence": 0.25, "wind_variation": 0.4,
+        "flutter_amount": 2.2, "flutter_frequency": 0.9}),
     "MODERATE": ("Vento moderato", "Piega costante e onde ben visibili sul campo", 'FORCE_WIND', {
         "wind_strength": radians(10.0), "wind_lean": 0.4, "wind_frequency": 0.5, "wind_wavelength": 14.0,
-        "wind_gust": 0.5, "wind_turbulence": 0.25, "wind_variation": 0.3}),
+        "wind_gust": 0.5, "wind_turbulence": 0.25, "wind_variation": 0.3,
+        "flutter_amount": 3.5, "flutter_frequency": 1.1}),
     "GUSTY": ("Raffiche", "Calma alternata a colpi di vento che attraversano il campo", 'FORCE_TURBULENCE', {
         "wind_strength": radians(14.0), "wind_lean": 0.3, "wind_frequency": 0.6, "wind_wavelength": 10.0,
-        "wind_gust": 0.9, "wind_turbulence": 0.35, "wind_variation": 0.3}),
+        "wind_gust": 0.9, "wind_turbulence": 0.35, "wind_variation": 0.3,
+        "flutter_amount": 4.8, "flutter_frequency": 1.3}),
     "STORM": ("Tempesta", "Oggetti molto piegati, oscillazioni rapide e caotiche", 'FORCE_FORCE', {
         "wind_strength": radians(24.0), "wind_lean": 0.6, "wind_frequency": 0.9, "wind_wavelength": 8.0,
-        "wind_gust": 0.8, "wind_turbulence": 0.5, "wind_variation": 0.2}),
+        "wind_gust": 0.8, "wind_turbulence": 0.5, "wind_variation": 0.2,
+        "flutter_amount": 6.6, "flutter_frequency": 1.6}),
 }
 
 

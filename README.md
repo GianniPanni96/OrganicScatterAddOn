@@ -131,6 +131,57 @@ riproduzione: le linee si piegano ad arco e la loro corda segue esattamente
 l'inclinazione dell'oggetto vero. Con circa 7.000 oggetti il calcolo costa pochi
 millisecondi per frame, con circa 190.000 circa 75 ms.
 
+### Fremito chioma
+
+Oltre all'inclinazione rigida, rami e foglie fremono. Per ogni mesh usata
+(originale e LOD 1-3) il layer crea alcune **varianti**: copie dell'oggetto che
+condividono la stessa mesh, con un modificatore *OS Flutter* che la deforma con
+fasi diverse. Ogni istanza ne usa una a caso. Le varianti stanno nella collezione
+nascosta *OS Flutter Library* e vengono create, aggiornate ed eliminate dal
+layer: gli oggetti originali e i LOD generati non vengono toccati, e rigenerare i
+LOD aggiorna le varianti.
+
+- **Ampiezza**: spostamento massimo della cima, in % dell'altezza dell'oggetto
+  (Brezza 2.2%, Tempesta 6.6%). La base resta ferma, la cima e i rami esterni si
+  muovono di più. Scalata dalla *Risposta al vento* dell'oggetto (0 = niente
+  fremito).
+- **Frequenza**: fremiti al secondo. **Dimensione rami**: distanza entro cui le
+  foglie si muovono insieme.
+- **Varianti** (1-4): più varianti = istanze vicine meno sincronizzate, ma ogni
+  variante è una mesh in più da preparare per il render (Cycles: circa 0.4 s e
+  170 MB di VRAM per albero ad alta risoluzione per variante).
+- **Solo in render**: in viewport le mesh restano ferme (si risparmia il ricalcolo a
+  ogni frame).
+
+Ampiezza, frequenza e dimensione rami si aggiornano senza ricostruire i nodi.
+Il costo non dipende dal numero di istanze ma dal numero di vertici delle mesh.
+Placeholder e billboard non fremono.
+
+### Foglie in volo
+
+Foglie che si staccano dalle chiome e volano nel verso del vento. Nessuna
+simulazione: ogni foglia è un rombo di 2 triangoli la cui posizione dipende solo
+dal tempo, quindi ogni frame si calcola da solo (scrubbing e render su più
+macchine danno lo stesso risultato). Tutte le foglie formano una sola mesh
+(4 vertici per foglia): per Cycles migliaia di istanze separate costerebbero
+decine di secondi per frame, una mesh piccola quasi nulla.
+
+- Gli **emettitori** sono tutti i punti dello scatter (anche quelli fuori camera):
+  ogni foglia parte da un punto a caso della chioma dell'oggetto istanziato lì,
+  scalata come l'istanza. La chioma si stima dalle facce con materiale foglia
+  (altrimenti la parte alta della mesh); gli oggetti con *Risposta al vento* 0
+  non emettono.
+- **Quantità** (foglie al secondo) e **Durata**: in volo ci sono al massimo
+  foglie/s x durata foglie (limite 100.000). Comparsa e scomparsa sono sfumate.
+- **Dimensione**: lunghezza della foglia (±30% a caso).
+- **Caoticità**: varietà di velocità, deriva laterale, ondeggiamento e rotazione.
+- **Trascinamento**: moltiplica la velocità nel verso del vento (che cresce con
+  l'*Intensità*). **Caduta**: velocità verso il basso. Le foglie spariscono
+  quando scendono sotto la quota del loro emettitore.
+- **Colori**: alla prima attivazione vengono campionati dalle texture colore dei
+  materiali foglia (k-means, colori in proporzione all'area); il contagocce li
+  ricampiona. Il materiale *OS Leaf* legge il colore per foglia.
+
 ## Billboard
 
 `LOD & Placeholder > Billboard (ultimo LOD) > Genera billboard` renderizza ogni
@@ -269,6 +320,10 @@ LOD e proxy generati finiscono nella collezione nascosta `OS LOD Library`.
   visibile solo di lato può sparire (aumenta il *Margine*). Oggetti eliminati non
   proiettano ombre né compaiono nei riflessi: usa *Mantieni entro* vicino alla
   camera.
+- Fremito chioma: le istanze che usano la stessa variante fremono in fase (con 2
+  varianti, metà degli alberi si muove insieme; l'inclinazione rigida resta
+  diversa per ognuno). Cycles non permette uno spostamento diverso per istanza
+  senza realizzare le mesh.
 
 ## Test
 
@@ -279,6 +334,8 @@ blender -b --factory-startup --python tests/billboard_test.py -- <cartella>  # b
 blender -b --factory-startup --python tests/culling_frustum_test.py  # culling versanti + geometria zone LOD
 blender -b --factory-startup --python tests/occlusion_test.py  # culling oggetti occlusi
 blender -b --factory-startup --python tests/wind_test.py      # vento e linee vento
+blender -b --factory-startup --python tests/flutter_test.py   # fremito chioma
+blender -b --factory-startup --python tests/leaves_test.py    # foglie in volo
 blender -b --factory-startup --python tests/lod_foliage_test.py  # LOD di alberi: foglie e rametti
 blender -b --factory-startup --python tests/surface_test.py  # superficie a collezione, cambio superficie, scene
 blender -b --factory-startup --python tests/billboard_orient_test.py  # orientamento billboard e oggetti ruotati

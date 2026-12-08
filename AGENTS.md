@@ -48,7 +48,7 @@ placeholder e billboard. Testato su Blender 5.0/5.3, minimo 4.2.
    - Con Blender disponibile, run dei test:
      `blender -b --factory-startup --python tests/smoke_test.py`
      (e `follow_test.py`, `perf_test.py`, `billboard_test.py`,
-     `culling_frustum_test.py`, `lod_foliage_test.py`, `surface_test.py`, `billboard_orient_test.py`, `occlusion_test.py`, `wind_test.py` per le aree specifiche; `frustum_screenshot.py`
+     `culling_frustum_test.py`, `lod_foliage_test.py`, `surface_test.py`, `billboard_orient_test.py`, `occlusion_test.py`, `wind_test.py`, `flutter_test.py`, `leaves_test.py` per le aree specifiche; `frustum_screenshot.py`
      in GUI per verificare il disegno in viewport).
 
 5. **Documentazione**

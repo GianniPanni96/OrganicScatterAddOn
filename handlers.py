@@ -12,13 +12,17 @@ _scene_cam = {}
 def on_load(_dummy=None):
     _obj_count.clear()
     _scene_cam.clear()
+    migrated = False
     for sc in bpy.data.scenes:
         try:
+            migrated |= core.migrate_scatter_pointer(sc)
             core.sync_refs(sc)
             for o in core.scene_layers(sc):
                 core.update_layer(o, sc)
         except Exception as e:  # mai bloccare il caricamento di un file
             print("[Organic Scatter] load:", e)
+    if migrated:
+        core.rebuild_relations()
 
 
 @persistent

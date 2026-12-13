@@ -299,7 +299,8 @@ class OS_OT_item_copy_to_all(_LayerOp, Operator):
         if not (0 <= L.item_index < len(L.items)):
             return {'CANCELLED'}
         src = L.items[L.item_index]
-        keys = ("scale_min", "scale_max", "scale_jitter", "align_normal", "rot_z", "tilt", "sink", "wind_response")
+        keys = ("scale_min", "scale_max", "scale_jitter", "align_normal", "rot_z", "tilt", "sink", "wind_response",
+                "leaves_emit")
         with core.suspended():
             for it in L.items:
                 for k in keys:
@@ -574,8 +575,24 @@ class OS_OT_freeze(_LayerOp, Operator):
     bl_description = ("Salva i punti calcolati: muovere la camera o cambiare LOD non ricalcola piu' la "
                       "distribuzione (molto piu' reattivo). Scongela per modificarla")
 
+    layer: StringProperty(options={'HIDDEN', 'SKIP_SAVE'},
+                          description="Oggetto layer su cui agire (vuoto = layer attivo)")
+
+    @classmethod
+    def poll(cls, context):
+        return len(context.scene.os_settings.layer_refs) > 0
+
+    @classmethod
+    def description(cls, context, properties):
+        obj = bpy.data.objects.get(properties.layer) if properties.layer else _layer(context)
+        if core.is_layer(obj) and obj.os_layer.frozen:
+            return "Distribuzione congelata: clic per sbloccarla e poterla modificare"
+        return cls.bl_description
+
     def execute(self, context):
-        obj = _layer(context)
+        obj = bpy.data.objects.get(self.layer) if self.layer else _layer(context)
+        if not core.is_layer(obj):
+            return {'CANCELLED'}
         if obj.os_layer.frozen:
             core.unfreeze(context, obj)
             self.report({'INFO'}, "Distribuzione sbloccata")

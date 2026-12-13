@@ -5,7 +5,7 @@ import bpy
 from bpy.types import Menu, Panel, UIList
 
 from . import core, presets
-from .props import DISPLAY_MODES
+from .props import DISPLAY_MODES, UI_TABS
 
 MODE_ICON = {m[0]: m[3] for m in DISPLAY_MODES}
 MODE_DESC = {m[0]: m[2] for m in DISPLAY_MODES}
@@ -35,9 +35,20 @@ def draw_follow_status(layout, L):
     if core.is_following(L):
         layout.label(text="Agganciata: segue le deformazioni", icon='SNAP_FACE')
     else:
-        r = layout.row()
-        r.alert = True
-        r.label(text="Non agganciata: sblocca e ricongela", icon='ERROR')
+        _alert(layout, "Non agganciata: sblocca e ricongela")
+
+
+def _alert(layout, text, icon='ERROR'):
+    r = layout.row()
+    r.alert = True
+    r.label(text=text, icon=icon)
+
+
+def _split(layout):
+    col = layout.column()
+    col.use_property_split = True
+    col.use_property_decorate = False
+    return col
 
 
 # ==========================================================================
@@ -53,12 +64,14 @@ class OS_UL_layers(UIList):
         L = obj.os_layer
         row = layout.row(align=True)
         row.prop(obj, "name", text="", emboss=False, icon=MODE_ICON.get(L.display_mode, 'PARTICLES'))
-        if L.frozen:
-            row.label(text="", icon='FREEZE')
         if L.preview_density:
             row.label(text="", icon='IMAGE_ZDEPTH')
         if L.dirty:
             row.label(text="", icon='FILE_REFRESH')
+        # congelamento cliccabile: acceso = congelato, spento = libero
+        fz = row.row(align=True)
+        fz.active = L.frozen
+        fz.operator("oscatter.freeze", text="", icon='FREEZE', emboss=False).layer = obj.name
         row.prop(obj, "hide_viewport", text="", emboss=False)
         row.prop(obj, "hide_render", text="", emboss=False)
 
@@ -80,6 +93,8 @@ class OS_UL_items(UIList):
         pct = (item.weight / total * 100.0) if (total > 0 and item.enabled) else 0.0
         st = sub.row(align=True)
         st.alignment = 'RIGHT'
+        if L.wind_use and L.leaves_use and item.leaves_emit:
+            st.label(text="", icon='OUTLINER_OB_POINTCLOUD')
         if item.billboard is not None and item.use_billboard and L.use_billboards:
             st.label(text="", icon='IMAGE_PLANE')
         st.label(text="%.0f%%" % pct, icon='CHECKMARK' if ready else 'DECORATE')
@@ -106,8 +121,18 @@ class OS_MT_transform_presets(Menu):
             op.preset, op.scope = k, 'ALL'
 
 
+class OS_MT_display_all(Menu):
+    bl_label = "Visualizza tutti i layer come"
+    bl_idname = "OS_MT_display_all"
+
+    def draw(self, context):
+        lay = self.layout
+        for m in DISPLAY_MODES:
+            lay.operator("oscatter.display_all", text=m[1], icon=m[3]).mode = m[0]
+
+
 # ==========================================================================
-# Pannelli
+# Pannelli: testata fissa (layer, visualizzazione, schede) + pannelli della scheda scelta
 # ==========================================================================
 
 class _Base:
@@ -116,12 +141,47 @@ class _Base:
     bl_category = "Scatter"
 
 
-class _Sub(_Base):
+class _Tab(_Base):
+    """Pannello di una scheda: visibile solo con un layer attivo e la sua scheda scelta."""
     bl_parent_id = "OS_PT_main"
+    tab = ''
 
     @classmethod
     def poll(cls, context):
-        return core.active_layer(context) is not None
+        return context.scene.os_settings.ui_tab == cls.tab and core.active_layer(context) is not None
+
+
+class _ItemTab(_Tab):
+    """Pannello che mostra l'oggetto selezionato nell'elenco della scheda Oggetti."""
+
+    @classmethod
+    def poll(cls, context):
+        if not super().poll(context):
+            return False
+        L = _layer_props(context)
+        return 0 <= L.item_index < len(L.items)
+
+    def draw_header(self, context):
+        it = _item(context)
+        self.layout.label(text=it.obj.name if it.obj else "", icon='OBJECT_DATA')
+
+
+def _layer_props(context):
+    return core.active_layer(context).os_layer
+
+
+def _item(context):
+    L = _layer_props(context)
+    return L.items[L.item_index]
+
+
+def _frozen_note(layout, L, what="modificare"):
+    """Distribuzione congelata: controlli bloccati, con il pulsante per sbloccare."""
+    if not L.frozen:
+        return
+    r = layout.row(align=True)
+    r.label(text="Congelata", icon='FREEZE')
+    r.operator("oscatter.freeze", text="Sblocca per " + what, icon='UNLOCKED')
 
 
 class OS_PT_main(_Base, Panel):
@@ -147,17 +207,38 @@ class OS_PT_main(_Base, Panel):
         col.operator("oscatter.layer_duplicate", text="", icon='DUPLICATE')
         col.separator()
         col.operator("oscatter.refresh", text="", icon='FILE_REFRESH').all_layers = False
+        col.prop(S, "auto_update", text="", icon='PLAY' if S.auto_update else 'PAUSE', toggle=True)
 
         obj = core.active_layer(context)
-        if obj is not None:
-            self.draw_summary(context, lay, obj)
+        if obj is None:
+            return
+        L = obj.os_layer
 
-        row = lay.row(align=True)
-        row.label(text="Tutti i layer:")
-        for m in DISPLAY_MODES:
-            row.operator("oscatter.display_all", text="", icon=m[3]).mode = m[0]
-        row.separator()
-        row.prop(S, "auto_update", text="Live", toggle=True)
+        # visualizzazione del layer attivo
+        r = lay.row(align=True)
+        r.scale_y = 1.2
+        r.prop(L, "display_mode", expand=True, icon_only=True)
+        r.separator()
+        r.operator("oscatter.toggle_preview", text="", icon='IMAGE_ZDEPTH', depress=L.preview_density)
+        r.menu("OS_MT_display_all", text="", icon='DOWNARROW_HLT')
+        c = lay.column(align=True)
+        if L.display_mode == 'HYBRID':
+            c.prop(L, "hybrid_range", text="Raggio LOD")
+        c.prop(L, "viewport_pct", text="Visibili", slider=True)
+
+        self.draw_status(context, lay, L)
+        if L.dirty:
+            r = lay.row()
+            r.alert = True
+            r.operator("oscatter.refresh", text="Applica modifiche in sospeso", icon='FILE_REFRESH').all_layers = False
+
+        # schede
+        lay.separator(factor=0.5)
+        # scheda attiva con il nome, le altre solo icona (nome nel tooltip)
+        r = lay.row(align=True)
+        r.scale_y = 1.4
+        for key, name, _d, icon, _i in UI_TABS:
+            r.prop_enum(S, "ui_tab", key, text=name if S.ui_tab == key else "", icon=icon)
 
     def draw_onboarding(self, lay):
         box = lay.box()
@@ -171,11 +252,102 @@ class OS_PT_main(_Base, Panel):
         row.scale_y = 1.8
         row.operator("oscatter.layer_add", text="Nuovo scatter", icon='ADD')
 
-    def draw_summary(self, context, lay, obj):
-        L = obj.os_layer
-        box = lay.box()
-        col = box.column(align=True)
-        sc = col.column(align=True)
+    def draw_status(self, context, lay, L):
+        """Una riga di riepilogo e, sotto, solo i problemi da risolvere."""
+        col = lay.column(align=True)
+        d, capped, area = core.effective_density(L)
+        n_items = len([i for i in L.items if i.enabled and i.obj])
+        col.label(text="%d oggetti • %s m² • max %s" % (n_items, fmt_num(area), fmt_num(area * d)),
+                  icon='FREEZE' if L.frozen else 'INFO')
+        if not core.surface_objects(L):
+            _alert(col, "Nessuna superficie (scheda Distribuzione)")
+        if not n_items:
+            _alert(col, "Nessun oggetto attivo da distribuire")
+        if capped:
+            _alert(col, "Densita' ridotta a %.3f/m² dal limite" % d)
+        if core.active_camera(L, context.scene) is None:
+            _alert(col, "Nessuna camera: LOD disattivati")
+        if L.frozen and L.follow_surface and not core.is_following(L):
+            _alert(col, "Non agganciata: sblocca e ricongela")
+
+
+# ---------------------------------------------------------------- Oggetti
+
+class OS_PT_items(_Tab, Panel):
+    bl_label = "Oggetti"
+    bl_idname = "OS_PT_items"
+    tab = 'OBJECTS'
+
+    def draw_header(self, context):
+        self.layout.label(text="", icon='OUTLINER_COLLECTION')
+
+    def draw(self, context):
+        lay = self.layout
+        L = _layer_props(context)
+        row = lay.row(align=True)
+        row.prop(L, "source_collection", text="")
+        row.operator("oscatter.items_sync", text="", icon='FILE_REFRESH')
+
+        row = lay.row()
+        row.template_list("OS_UL_items", "", L, "items", L, "item_index", rows=5)
+        col = row.column(align=True)
+        col.operator("oscatter.item_add_selected", text="", icon='ADD')
+        col.operator("oscatter.item_remove", text="", icon='REMOVE')
+        col.separator()
+        col.menu("OS_MT_transform_presets", text="", icon='PRESET')
+        col.operator("oscatter.item_copy_to_all", text="", icon='COPYDOWN')
+
+
+class OS_PT_item(_ItemTab, Panel):
+    bl_label = ""
+    bl_idname = "OS_PT_item"
+    tab = 'OBJECTS'
+
+    def draw(self, context):
+        lay = self.layout
+        L = _layer_props(context)
+        it = _item(context)
+        if it.obj is None:
+            lay.prop(it, "obj")
+        col = _split(lay)
+        col.prop(it, "weight", slider=True)
+        col.separator()
+        sub = col.column(align=True)
+        sub.prop(it, "scale_min", text="Scala min")
+        sub.prop(it, "scale_max", text="Max")
+        col.prop(it, "scale_jitter", slider=True)
+        col.separator()
+        col.prop(it, "align_normal", slider=True)
+        col.prop(it, "rot_z")
+        col.prop(it, "tilt")
+        col.prop(it, "sink")
+        col.separator()
+        r = col.row()
+        r.active = L.wind_use
+        r.prop(it, "wind_response", slider=True)
+        r = col.row()
+        r.active = L.wind_use and L.leaves_use
+        r.prop(it, "leaves_emit")
+        r = lay.row(align=True)
+        r.menu("OS_MT_transform_presets", text="Preset", icon='PRESET')
+        r.operator("oscatter.item_copy_to_all", text="Copia su tutti", icon='COPYDOWN')
+
+
+# ---------------------------------------------------------------- Distribuzione
+
+class OS_PT_surface(_Tab, Panel):
+    bl_label = "Superficie"
+    bl_idname = "OS_PT_surface"
+    tab = 'DIST'
+
+    def draw_header(self, context):
+        self.layout.label(text="", icon='MESH_GRID')
+
+    def draw(self, context):
+        lay = self.layout
+        L = _layer_props(context)
+        _frozen_note(lay, L, "cambiarla")
+        sc = lay.column(align=True)
         sc.enabled = not L.frozen
         sc.row(align=True).prop(L, "surface_mode", expand=True)
         r = sc.row(align=True)
@@ -188,112 +360,21 @@ class OS_PT_main(_Base, Panel):
         r.operator("oscatter.select", text="", icon='RESTRICT_SELECT_OFF').what = 'SURFACE'
         r.operator("oscatter.surface_from_selected", text="", icon='EYEDROPPER')
         if L.surface_mode == 'COLLECTION' and L.surface_collection is not None:
-            sc.label(text="%d oggetti mesh come un'unica superficie" % len(surfs), icon='MESH_GRID')
-        if L.frozen:
-            col.label(text="Sblocca per cambiare superficie", icon='FREEZE')
-        col.separator()
-        cam = core.active_camera(L, context.scene)
-        r = col.row(align=True)
-        if cam is not None:
-            r.label(text=cam.name + ("" if L.camera else "  (camera di scena)"), icon='CAMERA_DATA')
-            r.operator("oscatter.select", text="", icon='RESTRICT_SELECT_OFF', emboss=False).what = 'CAMERA'
-        else:
-            r.alert = True
-            r.label(text="Nessuna camera: LOD disattivati", icon='ERROR')
-        d, capped, area = core.effective_density(L)
-        n_items = len([i for i in L.items if i.enabled and i.obj])
-        col.label(text="%d oggetti  •  %s m²" % (n_items, fmt_num(area)), icon='INFO')
-        col.label(text="Fino a %s istanze" % fmt_num(area * d), icon='BLANK1')
-        if capped:
-            r = col.row()
-            r.alert = True
-            r.label(text="Densita' ridotta a %.3f/m² dal limite" % d, icon='ERROR')
-        if not n_items:
-            r = col.row()
-            r.alert = True
-            r.label(text="Nessun oggetto attivo da distribuire", icon='ERROR')
-        if L.frozen:
-            col.label(text="Distribuzione congelata", icon='FREEZE')
-        r = box.row(align=True)
-        r.prop(L, "display_mode", expand=True, icon_only=True)
-        r.separator()
-        r.operator("oscatter.toggle_preview", text="", icon='IMAGE_ZDEPTH', depress=L.preview_density)
-        if L.dirty:
-            r = box.row()
-            r.alert = True
-            r.operator("oscatter.refresh", text="Applica modifiche in sospeso", icon='FILE_REFRESH').all_layers = False
+            sc.label(text="%d oggetti mesh come un'unica superficie" % len(surfs), icon='INFO')
 
 
-class OS_PT_items(_Sub, Panel):
-    bl_label = "Oggetti"
-    bl_idname = "OS_PT_items"
-
-    def draw_header(self, context):
-        self.layout.label(text="", icon='OUTLINER_COLLECTION')
-
-    def draw(self, context):
-        lay = self.layout
-        obj = core.active_layer(context)
-        L = obj.os_layer
-        row = lay.row(align=True)
-        row.prop(L, "source_collection", text="")
-        row.operator("oscatter.items_sync", text="", icon='FILE_REFRESH')
-
-        row = lay.row()
-        row.template_list("OS_UL_items", "", L, "items", L, "item_index", rows=4)
-        col = row.column(align=True)
-        col.operator("oscatter.item_add_selected", text="", icon='ADD')
-        col.operator("oscatter.item_remove", text="", icon='REMOVE')
-        col.separator()
-        col.menu("OS_MT_transform_presets", text="", icon='PRESET')
-        col.operator("oscatter.item_copy_to_all", text="", icon='COPYDOWN')
-
-        if not (0 <= L.item_index < len(L.items)):
-            return
-        it = L.items[L.item_index]
-        box = lay.box()
-        head = box.row(align=True)
-        head.label(text=it.obj.name if it.obj else "Oggetto", icon='OBJECT_DATA')
-        head.menu("OS_MT_transform_presets", text="Preset", icon='PRESET')
-        if it.obj is None:
-            box.prop(it, "obj")
-        col = box.column()
-        col.use_property_split = True
-        col.use_property_decorate = False
-        col.prop(it, "weight", slider=True)
-        col.separator()
-        sub = col.column(align=True)
-        sub.prop(it, "scale_min", text="Scala min")
-        sub.prop(it, "scale_max", text="Max")
-        col.prop(it, "scale_jitter", slider=True)
-        col.separator()
-        col.prop(it, "align_normal", slider=True)
-        col.prop(it, "rot_z")
-        col.prop(it, "tilt")
-        col.prop(it, "sink")
-        r = col.row()
-        r.active = L.wind_use
-        r.prop(it, "wind_response", slider=True)
-        col.separator()
-        col.operator("oscatter.item_copy_to_all", text="Copia su tutti gli oggetti", icon='COPYDOWN')
-
-
-class OS_PT_distribution(_Sub, Panel):
-    bl_label = "Distribuzione"
+class OS_PT_distribution(_Tab, Panel):
+    bl_label = "Densita'"
     bl_idname = "OS_PT_distribution"
+    tab = 'DIST'
 
     def draw_header(self, context):
         self.layout.label(text="", icon='OUTLINER_OB_POINTCLOUD')
 
     def draw(self, context):
         lay = self.layout
-        obj = core.active_layer(context)
-        L = obj.os_layer
-        if L.frozen:
-            box = lay.box()
-            box.label(text="Distribuzione congelata", icon='FREEZE')
-            draw_follow_status(box, L)
-            box.operator("oscatter.freeze", text="Sblocca per modificare", icon='UNLOCKED')
+        L = _layer_props(context)
+        _frozen_note(lay, L)
         col = lay.column()
         col.enabled = not L.frozen
 
@@ -323,18 +404,15 @@ class OS_PT_distribution(_Sub, Panel):
         rr.active = L.use_limit
         rr.prop(L, "max_instances")
         if capped:
-            r = col.row()
-            r.alert = True
-            r.label(text="Limite attivo: %.3f/m² effettivi" % d, icon='ERROR')
-        col.separator()
+            _alert(col, "Limite attivo: %.3f/m² effettivi" % d)
         col.prop(L, "scale_by_density", slider=True)
         col.separator()
-        r = col.row(align=True)
-        r.scale_y = 1.3
-        r.operator("oscatter.toggle_preview", text="Anteprima densita'", icon='IMAGE_ZDEPTH', depress=L.preview_density)
+        col.operator("oscatter.toggle_preview", text="Anteprima densita'", icon='IMAGE_ZDEPTH',
+                     depress=L.preview_density)
         if L.preview_density:
             col.prop(L, "preview_subdiv")
-            wrap(col, context, "Giallo = densita' piena, blu scuro = vuoto. Visibile in Material Preview/Rendered.", 'INFO')
+            wrap(col, context, "Giallo = densita' piena, blu scuro = vuoto. Visibile in Material Preview/Rendered.",
+                 'INFO')
 
 
 def _mask_box(layout, context, L, key, label, icon, body):
@@ -360,15 +438,22 @@ def _mask_box(layout, context, L, key, label, icon, body):
         body(col)
 
 
-class OS_PT_masks(_Sub, Panel):
+MASK_KEYS = ("noise", "clump", "slope", "alt", "attr", "prox")
+
+
+class OS_PT_masks(_Tab, Panel):
     bl_label = "Mappe di densita'"
     bl_idname = "OS_PT_masks"
-    bl_parent_id = "OS_PT_distribution"
+    tab = 'DIST'
+
+    def draw_header(self, context):
+        L = _layer_props(context)
+        n = sum(bool(getattr(L, k + "_use")) for k in MASK_KEYS)
+        self.layout.label(text="(%d)" % n if n else "", icon='MOD_MASK')
 
     def draw(self, context):
         lay = self.layout
-        obj = core.active_layer(context)
-        L = obj.os_layer
+        L = _layer_props(context)
         lay.enabled = not L.frozen
 
         def noise(c):
@@ -419,9 +504,7 @@ class OS_PT_masks(_Sub, Panel):
             if len(surfs) > 1:
                 missing = [s.name for s in surfs if L.attr_name and s.vertex_groups.get(L.attr_name) is None]
                 if missing:
-                    r = c.row()
-                    r.alert = True
-                    r.label(text="Gruppo assente su %d oggetti: li' niente scatter" % len(missing), icon='ERROR')
+                    _alert(c, "Gruppo assente su %d oggetti: li' niente scatter" % len(missing))
             c.prop(L, "attr_invert")
             c.operator("oscatter.paint_mask", text="Dipingi maschera", icon='BRUSH_DATA')
 
@@ -429,9 +512,7 @@ class OS_PT_masks(_Sub, Panel):
             c.prop(L, "prox_object")
             c.prop(L, "prox_collection")
             if L.prox_object is None and L.prox_collection is None:
-                r = c.row()
-                r.alert = True
-                r.label(text="Scegli un oggetto o una collezione", icon='ERROR')
+                _alert(c, "Scegli un oggetto o una collezione")
             c.row().prop(L, "prox_mode", expand=True)
             c.prop(L, "prox_distance")
             c.prop(L, "prox_falloff")
@@ -444,20 +525,44 @@ class OS_PT_masks(_Sub, Panel):
         _mask_box(lay, context, L, "prox", "Prossimita'", 'PIVOT_CURSOR', prox)
 
 
-class OS_PT_lod(_Sub, Panel):
-    bl_label = "LOD & Placeholder"
+class OS_PT_freeze(_Tab, Panel):
+    bl_label = "Congelamento"
+    bl_idname = "OS_PT_freeze"
+    tab = 'DIST'
+
+    def draw_header(self, context):
+        self.layout.label(text="", icon='FREEZE')
+
+    def draw(self, context):
+        lay = self.layout
+        L = _layer_props(context)
+        r = lay.row()
+        r.scale_y = 1.4
+        if L.frozen:
+            r.operator("oscatter.freeze", text="Sblocca distribuzione", icon='UNLOCKED', depress=True)
+        else:
+            r.operator("oscatter.freeze", text="Congela distribuzione", icon='FREEZE')
+        lay.prop(L, "follow_surface")
+        draw_follow_status(lay, L)
+        wrap(lay, context, "Congelata, la distribuzione non si ricalcola: camera e LOD restano fluidi. "
+                           "Si congela e sblocca anche dall'icona nell'elenco dei layer.", 'INFO')
+
+
+# ---------------------------------------------------------------- LOD
+
+class OS_PT_lod(_Tab, Panel):
+    bl_label = "Livelli di dettaglio"
     bl_idname = "OS_PT_lod"
+    tab = 'LOD'
 
     def draw_header(self, context):
         self.layout.label(text="", icon='MOD_DECIM')
 
     def draw(self, context):
         lay = self.layout
-        obj = core.active_layer(context)
-        L = obj.os_layer
+        L = _layer_props(context)
         col = lay.column()
-        r = col.row(align=True)
-        r.prop(L, "lod_count")
+        col.prop(L, "lod_count")
         col.prop(L, "lod_method", text="")
         col.prop(L, "lod_foliage")
 
@@ -487,24 +592,11 @@ class OS_PT_lod(_Sub, Panel):
             r.prop(L, "bb_distance", text="")
         dists = [getattr(L, "lod_dist%d" % k) for k in range(1, L.lod_count + 1)]
         if any(b <= a for a, b in zip(dists, dists[1:])):
-            r = t.row()
-            r.alert = True
-            r.label(text="Le distanze devono crescere", icon='ERROR')
+            _alert(t, "Le distanze devono crescere")
         if L.use_billboards and dists and L.bb_distance <= dists[-1]:
-            r = t.row()
-            r.alert = True
-            r.label(text="Billboard prima dell'ultimo LOD", icon='ERROR')
-        box.label(text="Modifica le distanze (drag o frecce): il frustum delle zone LOD appare in viewport", icon='INFO')
+            _alert(t, "Billboard prima dell'ultimo LOD")
+        wrap(box, context, "Trascinando le distanze, le zone LOD appaiono in viewport.", 'INFO')
 
-        col.separator()
-        col.label(text="Placeholder (viewport)")
-        col.row().prop(L, "proxy_type", expand=True)
-        r = col.row(align=True)
-        if L.proxy_type == 'HULL':
-            r.prop(L, "proxy_faces")
-        r.prop(L, "proxy_display", text="")
-
-        col.separator()
         r = col.row(align=True)
         r.scale_y = 1.5
         r.operator("oscatter.generate_lods", text="Genera LOD + placeholder", icon='MOD_DECIM').scope = 'ALL'
@@ -512,156 +604,197 @@ class OS_PT_lod(_Sub, Panel):
         r.operator("oscatter.generate_lods", text="Solo attivo", icon='OBJECT_DATA').scope = 'ACTIVE'
         r.operator("oscatter.clear_lods", text="Rimuovi", icon='TRASH')
 
-        # ---- billboard
-        col.separator()
-        box = col.box()
-        head = box.row(align=True)
-        head.prop(L, "use_billboards", text="")
-        head.label(text="Billboard (ultimo LOD)", icon='IMAGE_PLANE')
-        bcol = box.column()
-        bcol.active = L.use_billboards
-        bcol.use_property_split = True
-        bcol.use_property_decorate = False
-        bcol.prop(L, "bb_distance", text="Da distanza")
-        bcol.prop(L, "bb_views")
-        bcol.prop(L, "bb_resolution")
-        bcol.prop(L, "bb_samples")
-        bcol.prop(L, "bb_translucency", slider=True)
-        r = box.row(align=True)
-        r.scale_y = 1.4
-        r.operator("oscatter.generate_billboards", text="Genera billboard", icon='RENDER_STILL').scope = 'ALL'
-        r = box.row(align=True)
-        r.operator("oscatter.generate_billboards", text="Solo attivo", icon='OBJECT_DATA').scope = 'ACTIVE'
-        r.operator("oscatter.clear_billboards", text="Rimuovi", icon='TRASH')
-        wrap(box, context, "Mappe: albedo, normale tangente, normale globale, traslucenza. Il piano ruota "
-                           "attorno a Z per guardare la camera e mostra la vista che corrisponde alla "
-                           "rotazione dell'oggetto.", 'INFO')
 
-        if 0 <= L.item_index < len(L.items):
-            it = L.items[L.item_index]
-            box = col.box()
-            box.label(text="Assegnazione manuale: %s" % (it.obj.name if it.obj else "-"), icon='OBJECT_DATA')
-            c = box.column(align=True)
-            for k in range(1, L.lod_count + 1):
-                c.prop(it, "lod%d" % k)
-            c.prop(it, "proxy", text="Proxy")
-            r = c.row(align=True)
-            r.prop(it, "billboard", text="Billboard")
-            r.prop(it, "use_billboard", text="", icon='HIDE_OFF' if it.use_billboard else 'HIDE_ON')
-            if it.billboard is not None:
-                bc = box.column()
-                bc.active = it.use_billboard and L.use_billboards
-                bc.prop(it, "billboard_only")
-                bc.prop(it, "bb_up", slider=True)
-                wrap(bc, context, "Il piano del billboard deve avere la faccia verso -Y e l'alto verso +Z "
-                                  "(rotazione e scala dell'oggetto vengono rispettate).", 'INFO')
-
-
-class OS_PT_camera(_Sub, Panel):
-    bl_label = "Camera & Culling"
-    bl_idname = "OS_PT_camera"
-    bl_parent_id = "OS_PT_lod"
-
-    def draw(self, context):
-        lay = self.layout
-        obj = core.active_layer(context)
-        L = obj.os_layer
-        col = lay.column()
-        col.use_property_split = True
-        col.use_property_decorate = False
-        col.prop(L, "camera")
-        if L.camera is None:
-            sc = context.scene.camera
-            col.label(text="Usa: %s" % (sc.name if sc else "nessuna camera di scena"), icon='CAMERA_DATA')
-        col.prop(L, "lod_dither", text="Transizione", slider=True)
-        col.separator()
-        col.prop(L, "frustum_cull")
-        sub = col.column()
-        sub.active = L.frustum_cull
-        sub.prop(L, "frustum_margin", text="Margine", slider=True)
-        sub.prop(L, "frustum_pad", text="Ingombro")
-        sub.prop(L, "near_keep", text="Mantieni entro")
-        sub.prop(L, "frustum_viewport")
-        cam = core.active_camera(L, context.scene)
-        if L.frustum_cull and cam is not None and cam.data.type == 'ORTHO':
-            sub.label(text="Camera ortografica: frustum non supportato", icon='ERROR')
-        col.separator()
-        col.prop(L, "backface_cull")
-        sub = col.column()
-        sub.active = L.backface_cull
-        sub.prop(L, "backface_tolerance")
-        col.separator()
-        col.prop(L, "occlusion_cull")
-        sub = col.column()
-        sub.active = L.occlusion_cull
-        sub.prop(L, "occlusion_margin")
-        sub.prop(L, "occlusion_surface")
-        sub.prop(L, "occlusion_collection")
-        sub.prop(L, "near_keep", text="Mantieni entro")
-        sub.prop(L, "occlusion_viewport")
-        if L.occlusion_cull and not L.occlusion_surface and L.occlusion_collection is None:
-            sub.label(text="Nessun ostacolo: niente da nascondere", icon='INFO')
-        col.separator()
-        col.prop(L, "use_far_cull", text="Limite distanza")
-        sub = col.column()
-        sub.active = L.use_far_cull
-        sub.prop(L, "far_distance")
-
-
-class OS_PT_viewport(_Sub, Panel):
-    bl_label = "Viewport & Prestazioni"
-    bl_idname = "OS_PT_viewport"
+class OS_PT_proxy(_Tab, Panel):
+    bl_label = "Placeholder"
+    bl_idname = "OS_PT_proxy"
+    tab = 'LOD'
 
     def draw_header(self, context):
-        self.layout.label(text="", icon='RESTRICT_VIEW_OFF')
+        self.layout.label(text="", icon='MESH_CUBE')
 
     def draw(self, context):
         lay = self.layout
-        obj = core.active_layer(context)
-        L = obj.os_layer
-        col = lay.column()
-        g = col.grid_flow(columns=2, align=True, even_columns=True)
-        g.scale_y = 1.3
-        g.prop_enum(L, "display_mode", 'POINTS')
-        g.prop_enum(L, "display_mode", 'PROXY')
-        g.prop_enum(L, "display_mode", 'HYBRID')
-        g.prop_enum(L, "display_mode", 'LOD')
-        g.prop_enum(L, "display_mode", 'LINES')
-        wrap(col, context, MODE_DESC[L.display_mode])
-        if L.display_mode == 'HYBRID':
-            col.prop(L, "hybrid_range")
-        col.prop(L, "viewport_pct", slider=True)
-        col.separator()
-        r = col.row()
-        r.scale_y = 1.4
-        if L.frozen:
-            r.operator("oscatter.freeze", text="Sblocca distribuzione", icon='UNLOCKED', depress=True)
-        else:
-            r.operator("oscatter.freeze", text="Congela distribuzione", icon='FREEZE')
-        col.prop(L, "follow_surface")
-        draw_follow_status(col, L)
-        box = col.box()
-        wrap(box, context, "Flusso consigliato: 'Punti' per regolare la densita', 'Ibrido' mentre componi, "
-                           "'LOD' per controllare il risultato finale. Congela la distribuzione per animare la camera "
-                           "in tempo reale: con 'Segui superficie animata' gli oggetti restano agganciati anche a un "
-                           "terreno deformato nel tempo.", 'INFO')
+        L = _layer_props(context)
+        lay.row().prop(L, "proxy_type", expand=True)
+        r = lay.row(align=True)
+        if L.proxy_type == 'HULL':
+            r.prop(L, "proxy_faces")
+        r.prop(L, "proxy_display", text="")
+        lay.label(text="Si generano con 'Genera LOD + placeholder'", icon='INFO')
 
 
-class OS_PT_wind(_Sub, Panel):
-    bl_label = "Vento"
-    bl_idname = "OS_PT_wind"
+class OS_PT_billboard(_Tab, Panel):
+    bl_label = "Billboard"
+    bl_idname = "OS_PT_billboard"
+    tab = 'LOD'
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw_header(self, context):
-        self.layout.prop(core.active_layer(context).os_layer, "wind_use", text="", icon='FORCE_WIND')
+        self.layout.prop(_layer_props(context), "use_billboards", text="")
 
     def draw(self, context):
         lay = self.layout
-        L = core.active_layer(context).os_layer
+        L = _layer_props(context)
+        col = _split(lay)
+        col.active = L.use_billboards
+        col.prop(L, "bb_distance", text="Da distanza")
+        col.prop(L, "bb_views")
+        col.prop(L, "bb_resolution")
+        col.prop(L, "bb_samples")
+        col.prop(L, "bb_translucency", slider=True)
+        r = lay.row(align=True)
+        r.scale_y = 1.4
+        r.operator("oscatter.generate_billboards", text="Genera billboard", icon='RENDER_STILL').scope = 'ALL'
+        r = lay.row(align=True)
+        r.operator("oscatter.generate_billboards", text="Solo attivo", icon='OBJECT_DATA').scope = 'ACTIVE'
+        r.operator("oscatter.clear_billboards", text="Rimuovi", icon='TRASH')
+        wrap(lay, context, "Piano che ruota verso la camera con la vista renderizzata corrispondente (albedo, "
+                           "normali, traslucenza). Ultimo livello, oltre la distanza billboard.", 'INFO')
+
+
+class OS_PT_assign(_ItemTab, Panel):
+    bl_label = ""
+    bl_idname = "OS_PT_assign"
+    tab = 'LOD'
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw_header(self, context):
+        it = _item(context)
+        self.layout.label(text="Assegna a mano: " + (it.obj.name if it.obj else "-"), icon='OBJECT_DATA')
+
+    def draw(self, context):
+        lay = self.layout
+        L = _layer_props(context)
+        it = _item(context)
+        c = lay.column(align=True)
+        for k in range(1, L.lod_count + 1):
+            c.prop(it, "lod%d" % k)
+        c.prop(it, "proxy", text="Proxy")
+        r = c.row(align=True)
+        r.prop(it, "billboard", text="Billboard")
+        r.prop(it, "use_billboard", text="", icon='HIDE_OFF' if it.use_billboard else 'HIDE_ON')
+        if it.billboard is not None:
+            bc = lay.column()
+            bc.active = it.use_billboard and L.use_billboards
+            bc.prop(it, "billboard_only")
+            bc.prop(it, "bb_up", slider=True)
+            wrap(bc, context, "Il piano del billboard deve avere la faccia verso -Y e l'alto verso +Z "
+                              "(rotazione e scala dell'oggetto vengono rispettate).", 'INFO')
+        lay.label(text="L'oggetto si sceglie nella scheda Oggetti", icon='INFO')
+
+
+# ---------------------------------------------------------------- Camera
+
+class OS_PT_camera(_Tab, Panel):
+    bl_label = "Camera"
+    bl_idname = "OS_PT_camera"
+    tab = 'CAMERA'
+
+    def draw_header(self, context):
+        self.layout.label(text="", icon='CAMERA_DATA')
+
+    def draw(self, context):
+        lay = self.layout
+        L = _layer_props(context)
+        col = _split(lay)
+        r = col.row(align=True)
+        r.prop(L, "camera")
+        r.operator("oscatter.select", text="", icon='RESTRICT_SELECT_OFF').what = 'CAMERA'
+        if L.camera is None:
+            sc = context.scene.camera
+            col.label(text="Usa: %s" % (sc.name if sc else "nessuna camera di scena"), icon='CAMERA_DATA')
+        col.prop(L, "lod_dither", text="Transizione LOD", slider=True)
+
+
+class _Cull(_Tab):
+    """Culling: interruttore nella testata del pannello."""
+    tab = 'CAMERA'
+    flag = ''
+
+    def draw_header(self, context):
+        self.layout.prop(_layer_props(context), self.flag, text="")
+
+
+class OS_PT_cull_frustum(_Cull, Panel):
+    bl_label = "Fuori inquadratura"
+    bl_idname = "OS_PT_cull_frustum"
+    flag = "frustum_cull"
+
+    def draw(self, context):
+        L = _layer_props(context)
+        col = _split(self.layout)
+        col.active = L.frustum_cull
+        col.prop(L, "frustum_margin", text="Margine", slider=True)
+        col.prop(L, "frustum_pad", text="Ingombro")
+        col.prop(L, "near_keep", text="Mantieni entro")
+        col.prop(L, "frustum_viewport")
+        cam = core.active_camera(L, context.scene)
+        if L.frustum_cull and cam is not None and cam.data.type == 'ORTHO':
+            _alert(col, "Camera ortografica: non supportato")
+
+
+class OS_PT_cull_backface(_Cull, Panel):
+    bl_label = "Versanti nascosti"
+    bl_idname = "OS_PT_cull_backface"
+    flag = "backface_cull"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        L = _layer_props(context)
+        col = _split(self.layout)
+        col.active = L.backface_cull
+        col.prop(L, "backface_tolerance")
+        col.prop(L, "near_keep", text="Mantieni entro")
+
+
+class OS_PT_cull_occlusion(_Cull, Panel):
+    bl_label = "Oggetti occlusi"
+    bl_idname = "OS_PT_cull_occlusion"
+    flag = "occlusion_cull"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        L = _layer_props(context)
+        col = _split(self.layout)
+        col.active = L.occlusion_cull
+        col.prop(L, "occlusion_margin")
+        col.prop(L, "occlusion_surface")
+        col.prop(L, "occlusion_collection")
+        col.prop(L, "near_keep", text="Mantieni entro")
+        col.prop(L, "occlusion_viewport")
+        if L.occlusion_cull and not L.occlusion_surface and L.occlusion_collection is None:
+            col.label(text="Nessun ostacolo: niente da nascondere", icon='INFO')
+
+
+class OS_PT_cull_far(_Cull, Panel):
+    bl_label = "Limite distanza"
+    bl_idname = "OS_PT_cull_far"
+    flag = "use_far_cull"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        L = _layer_props(context)
+        col = _split(self.layout)
+        col.active = L.use_far_cull
+        col.prop(L, "far_distance")
+
+
+# ---------------------------------------------------------------- Vento
+
+class OS_PT_wind(_Tab, Panel):
+    bl_label = "Vento"
+    bl_idname = "OS_PT_wind"
+    tab = 'WIND'
+
+    def draw_header(self, context):
+        self.layout.prop(_layer_props(context), "wind_use", text="")
+
+    def draw(self, context):
+        lay = self.layout
+        L = _layer_props(context)
         lay.prop(L, "wind_preset", text="Preset")
-        col = lay.column()
-        col.use_property_split = True
-        col.use_property_decorate = False
+        col = _split(lay)
         col.active = L.wind_use
         col.prop(L, "wind_direction")
         col.prop(L, "wind_strength")
@@ -672,55 +805,89 @@ class OS_PT_wind(_Sub, Panel):
         col.prop(L, "wind_gust", slider=True)
         col.prop(L, "wind_turbulence", slider=True)
         col.prop(L, "wind_variation", slider=True)
-        r = lay.row()
-        r.scale_y = 1.3
-        r.prop_enum(L, "display_mode", 'LINES', text="Anteprima con linee vento")
-        wrap(lay, context, "Avvia la riproduzione dell'animazione per vedere il movimento. La 'Risposta al vento' "
-                           "di ogni oggetto (pannello Oggetti) lo rende piu' rigido o piu' flessibile.", 'INFO')
+        lay.prop_enum(L, "display_mode", 'LINES', text="Anteprima con linee vento")
+        wrap(lay, context, "Avvia la riproduzione per vedere il movimento. La rigidita' di ogni oggetto e' la "
+                           "'Risposta al vento' (scheda Oggetti).", 'INFO')
 
-        box = lay.box()
-        box.active = L.wind_use
-        box.prop(L, "flutter_use", icon='OUTLINER_OB_FORCE_FIELD')
-        col = box.column()
-        col.use_property_split = True
-        col.use_property_decorate = False
+
+class OS_PT_flutter(_Tab, Panel):
+    bl_label = "Fremito chioma"
+    bl_idname = "OS_PT_flutter"
+    tab = 'WIND'
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw_header(self, context):
+        L = _layer_props(context)
+        self.layout.active = L.wind_use
+        self.layout.prop(L, "flutter_use", text="")
+
+    def draw(self, context):
+        lay = self.layout
+        L = _layer_props(context)
+        col = _split(lay)
         col.active = L.wind_use and L.flutter_use
         col.prop(L, "flutter_amount", slider=True)
         col.prop(L, "flutter_frequency")
         col.prop(L, "flutter_size")
         col.prop(L, "flutter_variants")
         col.prop(L, "flutter_render_only")
-        if L.flutter_use:
-            wrap(box, context, "Deforma chioma e rami delle mesh LOD (le linee vento non lo mostrano: usa "
-                               "la viewport LOD o un render). Si regola anche dopo aver generato i LOD.", 'INFO')
+        wrap(lay, context, "Deforma chioma e rami delle mesh LOD (non si vede con le linee vento). Si regola "
+                           "anche dopo aver generato i LOD.", 'INFO')
 
-        box = lay.box()
-        box.active = L.wind_use
-        box.prop(L, "leaves_use", icon='OUTLINER_OB_POINTCLOUD')
-        col = box.column()
-        col.use_property_split = True
-        col.use_property_decorate = False
+
+class OS_PT_leaves(_Tab, Panel):
+    bl_label = "Foglie in volo"
+    bl_idname = "OS_PT_leaves"
+    tab = 'WIND'
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw_header(self, context):
+        L = _layer_props(context)
+        self.layout.active = L.wind_use
+        self.layout.prop(L, "leaves_use", text="")
+
+    def draw(self, context):
+        lay = self.layout
+        L = _layer_props(context)
+        col = _split(lay)
         col.active = L.wind_use and L.leaves_use
         col.prop(L, "leaves_rate")
         col.prop(L, "leaves_lifetime")
         col.prop(L, "leaves_size")
-        col.prop(L, "leaves_chaos", slider=True)
+        col.separator()
+        col.prop(L, "leaves_sync", slider=True)
+        col.prop(L, "leaves_inertia")
+        col.prop(L, "leaves_spread", slider=True)
+        col.separator()
         col.prop(L, "leaves_drift", slider=True)
-        col.prop(L, "leaves_fall")
+        col.prop(L, "leaves_chaos", slider=True)
+        col.prop(L, "leaves_velocity")
+        col.separator()
         n = max(1, min(L.leaf_ncol or 6, 6))
         r = col.row(align=True)
         r.use_property_split = False
         for j in range(n):
             r.prop(L, "leaf_col%d" % j, text="")
         r.operator("oscatter.sample_leaf_colors", text="", icon='EYEDROPPER')
+        col.prop(L, "leaves_solo")
         if L.leaves_use:
-            alive = min(int(L.leaves_rate * L.leaves_lifetime + 0.999), core.LEAF_MAX)
-            wrap(box, context, "%d foglie in volo al massimo. Partono dalle chiome (altezza calcolata dalle "
-                               "foglie degli oggetti) e seguono la direzione del vento." % alive, 'INFO')
+            n, rate, _m = core.leaf_budget(L)
+            short = rate < L.leaves_rate * 0.99
+            msg = "%s particelle, %.0f foglie/s in media." % (fmt_num(n), rate)
+            if short:
+                msg += " Limite di %s particelle: abbassa la durata o il distacco sulle frenate." % fmt_num(
+                    core.LEAF_MAX)
+            else:
+                msg += " Emettono gli oggetti con 'Albero: perde foglie' (scheda Oggetti)."
+            wrap(lay, context, msg, 'ERROR' if short else 'INFO')
 
 
-classes = (OS_UL_layers, OS_UL_items, OS_MT_transform_presets, OS_PT_main, OS_PT_items,
-           OS_PT_distribution, OS_PT_masks, OS_PT_lod, OS_PT_camera, OS_PT_wind, OS_PT_viewport)
+classes = (OS_UL_layers, OS_UL_items, OS_MT_transform_presets, OS_MT_display_all, OS_PT_main,
+           OS_PT_items, OS_PT_item,
+           OS_PT_surface, OS_PT_distribution, OS_PT_masks, OS_PT_freeze,
+           OS_PT_lod, OS_PT_proxy, OS_PT_billboard, OS_PT_assign,
+           OS_PT_camera, OS_PT_cull_frustum, OS_PT_cull_backface, OS_PT_cull_occlusion, OS_PT_cull_far,
+           OS_PT_wind, OS_PT_flutter, OS_PT_leaves)
 
 
 def register():

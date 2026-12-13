@@ -150,6 +150,10 @@ class OS_Item(PropertyGroup):
                                  update=_upd,
                                  description="Quanto questo oggetto si muove col vento: 0 = fermo (rocce), "
                                              "1 = normale, oltre 1 = piu' flessibile (erba alta)")
+    leaves_emit: BoolProperty(name="Albero: perde foglie", default=True, update=_upd,
+                              description="Con 'Foglie in volo' attivo, la chioma di questo oggetto emette foglie "
+                                          "(da un segmento verticale dentro la chioma). Spegnilo per rocce, "
+                                          "cespugli e oggetti senza foglie")
 
 
 # ==========================================================================
@@ -425,9 +429,10 @@ class OS_Layer(PropertyGroup):
 
     # ---------------- vento: foglie in volo
     leaves_use: BoolProperty(name="Foglie in volo", default=False, update=_leaves_use_update,
-                             description="Foglie che si staccano dalle chiome e volano nel verso del vento. "
-                                         "Movimento calcolato, senza simulazione: nessuna cache, ogni frame "
-                                         "e' indipendente")
+                             description="Foglie che si staccano dalle chiome quando il vento le scuote, "
+                                         "con la velocita' dei rami, e poi volano nel verso del vento. "
+                                         "Movimento calcolato: ogni frame e' indipendente (su superfici "
+                                         "animate serve la cache della simulazione, vedi manuale)")
     leaves_rate: FloatProperty(name="Quantita'", default=30.0, min=0.0, soft_max=500.0, update=_upd,
                                description="Foglie emesse al secondo su tutto il layer")
     leaves_lifetime: FloatProperty(name="Durata", default=8.0, min=0.1, soft_max=60.0, precision=1, update=_upd,
@@ -440,8 +445,28 @@ class OS_Layer(PropertyGroup):
     leaves_drift: FloatProperty(name="Trascinamento", default=1.0, min=0.0, soft_max=3.0, subtype='FACTOR',
                                 update=_upd,
                                 description="Velocita' orizzontale rispetto a quella data dall'intensita' del vento")
-    leaves_fall: FloatProperty(name="Caduta", default=0.9, min=0.0, soft_max=5.0, unit='VELOCITY', update=_upd,
-                               description="Velocita' di discesa")
+    leaves_velocity: FloatVectorProperty(name="Caduta", size=3, subtype='VELOCITY', default=(0.0, 0.0, -0.9),
+                                         soft_min=-5.0, soft_max=5.0, update=_upd,
+                                         description="Velocita' costante (m/s) che si somma alla deriva del vento: "
+                                                     "Z negativa = scende, X/Y = spinta orizzontale fissa")
+    leaves_sync: FloatProperty(name="Distacco sulle frenate", default=0.8, min=0.0, max=1.0, subtype='FACTOR',
+                               update=_upd,
+                               description="0 = le foglie si staccano a ritmo costante. 1 = solo quando la chioma "
+                                           "frena bruscamente (fine di un'oscillazione, calo di una raffica): "
+                                           "emissione a picchi che scorrono sul campo con l'onda del vento. "
+                                           "La quantita' media resta quella impostata")
+    leaves_inertia: FloatProperty(name="Inerzia", default=0.8, min=0.05, soft_max=3.0, unit='TIME_ABSOLUTE',
+                                  update=_upd,
+                                  description="Secondi in cui una foglia perde la velocita' del ramo da cui si e' "
+                                              "staccata e passa a deriva del vento + caduta. Piu' alto = le foglie "
+                                              "vengono lanciate piu' lontano dalla chioma")
+    leaves_spread: FloatProperty(name="Spessore emettitori", default=0.5, min=0.0, max=1.0, subtype='FACTOR',
+                                 update=_upd,
+                                 description="Gli emettitori sono segmenti verticali dentro la chioma: 0 = sull'asse "
+                                             "del tronco, 1 = partenza fino al bordo della chioma")
+    leaves_solo: BoolProperty(name="Solo foglie in viewport", default=False, update=_upd,
+                              description="In viewport nasconde gli oggetti del layer e mostra solo le foglie "
+                                          "(il render non cambia)")
     leaf_ncol: IntProperty(default=0, min=0, max=6, options={'HIDDEN'})
     leaf_col0: FloatVectorProperty(name="Colore 1", subtype='COLOR', size=3, min=0.0, max=1.0,
                                    default=(0.20, 0.32, 0.06), update=_upd)
@@ -471,9 +496,19 @@ class OS_LayerRef(PropertyGroup):
     obj: PointerProperty(type=bpy.types.Object)
 
 
+UI_TABS = [
+    ('OBJECTS', "Oggetti", "Oggetti distribuiti: frequenza, scala, rotazione, risposta al vento, foglie", 'OUTLINER_COLLECTION', 0),
+    ('DIST', "Distribuzione", "Superficie, densita', mappe di densita' e congelamento", 'OUTLINER_OB_POINTCLOUD', 1),
+    ('LOD', "LOD", "Livelli di dettaglio, placeholder e billboard", 'MOD_DECIM', 2),
+    ('CAMERA', "Camera e culling", "Camera, transizione tra LOD, oggetti esclusi dal render", 'CAMERA_DATA', 3),
+    ('WIND', "Vento", "Vento, fremito della chioma e foglie in volo", 'FORCE_WIND', 4),
+]
+
+
 class OS_Settings(PropertyGroup):
     layer_refs: CollectionProperty(type=OS_LayerRef)
     layer_index: IntProperty(default=0)
+    ui_tab: EnumProperty(name="Scheda", items=UI_TABS, default='OBJECTS', options=set())
     auto_update: BoolProperty(name="Aggiornamento live", default=True,
                               description="Aggiorna lo scatter a ogni modifica. Disattiva su scene pesanti e usa 'Aggiorna'")
     scatter_collection: PointerProperty(type=bpy.types.Collection, options={'HIDDEN'},

@@ -79,15 +79,25 @@ def tick():
             setup()
             return 2.0
         win, area, region = view3d()
-        if 1 <= s <= 6:
-            path = os.path.join(OUT, "ui_%d.png" % s)
+        # una schermata per scheda, con tutti i pannelli aperti
+        from organic_scatter.props import UI_TABS
+        tabs = [t[0] for t in UI_TABS]
+        if 1 <= s <= 2 * len(tabs):
+            k, phase = divmod(s - 1, 2)
+            S = bpy.context.scene.os_settings
+            if phase == 0:
+                S.ui_tab = tabs[k]
+                with bpy.context.temp_override(window=win, area=area, region=region):
+                    bpy.ops.view2d.scroll_up(page=True)
+                    for _ in range(4):
+                        bpy.ops.view2d.scroll_up(page=True)
+                region.tag_redraw()
+                return 0.6
+            path = os.path.join(OUT, "ui_%d_%s.png" % (k + 1, tabs[k].lower()))
             with bpy.context.temp_override(window=win, area=area):
                 bpy.ops.screen.screenshot_area(filepath=path)
             print("SCREENSHOT", path)
-            with bpy.context.temp_override(window=win, area=area, region=region):
-                for _ in range(14):
-                    bpy.ops.view2d.scroll_down()
-            return 0.8
+            return 0.3
         bpy.ops.wm.quit_blender()
         return None
     except Exception:

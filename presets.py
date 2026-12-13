@@ -96,19 +96,19 @@ PRESET_LOOKUP = {p[0]: p for p in DENSITY_PRESETS}
 TRANSFORM_PRESETS = {
     "TREES": ("Alberi", "Verticali, leggera inclinazione, grande variazione di scala", 'OUTLINER_OB_FORCE_FIELD', {
         "scale_min": 0.75, "scale_max": 1.3, "scale_jitter": 0.06, "align_normal": 0.0,
-        "rot_z": radians(360), "tilt": radians(3), "sink": -0.05, "wind_response": 0.6}),
+        "rot_z": radians(360), "tilt": radians(3), "sink": -0.05, "wind_response": 0.6, "leaves_emit": True}),
     "BUSHES": ("Cespugli", "Seguono un po' il terreno, forma variabile", 'MESH_ICOSPHERE', {
         "scale_min": 0.6, "scale_max": 1.4, "scale_jitter": 0.15, "align_normal": 0.3,
-        "rot_z": radians(360), "tilt": radians(6), "sink": -0.03, "wind_response": 0.8}),
+        "rot_z": radians(360), "tilt": radians(6), "sink": -0.03, "wind_response": 0.8, "leaves_emit": False}),
     "GRASS": ("Erba e piante", "Allineate parzialmente al terreno, inclinazioni casuali", 'STRANDS', {
         "scale_min": 0.6, "scale_max": 1.25, "scale_jitter": 0.18, "align_normal": 0.6,
-        "rot_z": radians(360), "tilt": radians(12), "sink": 0.0, "wind_response": 1.2}),
+        "rot_z": radians(360), "tilt": radians(12), "sink": 0.0, "wind_response": 1.2, "leaves_emit": False}),
     "ROCKS": ("Rocce", "Orientamento libero, parzialmente interrate, forme molto variate", 'MESH_ICOSPHERE', {
         "scale_min": 0.35, "scale_max": 1.6, "scale_jitter": 0.3, "align_normal": 1.0,
-        "rot_z": radians(360), "tilt": radians(40), "sink": -0.15, "wind_response": 0.0}),
+        "rot_z": radians(360), "tilt": radians(40), "sink": -0.15, "wind_response": 0.0, "leaves_emit": False}),
     "DEBRIS": ("Detriti e foglie", "Appoggiati sulla superficie, rotazione libera sul piano", 'FORCE_TURBULENCE', {
         "scale_min": 0.5, "scale_max": 1.5, "scale_jitter": 0.2, "align_normal": 1.0,
-        "rot_z": radians(360), "tilt": radians(8), "sink": 0.0, "wind_response": 0.2}),
+        "rot_z": radians(360), "tilt": radians(8), "sink": 0.0, "wind_response": 0.2, "leaves_emit": False}),
 }
 
 

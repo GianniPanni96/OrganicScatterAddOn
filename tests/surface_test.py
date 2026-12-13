@@ -133,6 +133,26 @@ def run():
     check([r.obj for r in sc.os_settings.layer_refs] == [obj] and [r.obj for r in sc2.os_settings.layer_refs] == [obj2],
           "lista layer separata per scena")
 
+    # layer disattivato in viewport: non va valutato (niente puntatori ID alla sua collezione)
+    def in_dg(o):
+        dg = bpy.context.evaluated_depsgraph_get()
+        dg.update()
+        return any(i.original == o for i in dg.ids if isinstance(i, bpy.types.Object))
+    check(sc.os_settings.scatter_collection is None and col_a.get(core.SCATTER_MARK),
+          "collezione riconosciuta da un marcatore, nessun puntatore nella scena")
+    obj.hide_viewport = True
+    core.rebuild_relations()
+    check(not in_dg(obj), "layer disattivato in viewport: non valutato")
+    sc.os_settings.scatter_collection = col_a       # file salvato con la 1.9
+    core.rebuild_relations()
+    leaked = in_dg(obj)
+    from organic_scatter import handlers
+    handlers.on_load()
+    check(sc.os_settings.scatter_collection is None and core.scatter_collection(sc) == col_a and not in_dg(obj),
+          "file vecchio: puntatore rimosso al caricamento (prima il layer disattivato %s valutato)"
+          % ("era" if leaked else "non era"))
+    obj.hide_viewport = False
+
     # salvataggio / riapertura
     path = os.path.join(bpy.app.tempdir, "os_surface.blend")
     names = (obj.name, obj2.name)

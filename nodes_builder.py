@@ -19,7 +19,7 @@ import math
 
 import bpy
 
-SIG_VERSION = 14
+SIG_VERSION = 17
 MOD_DIST = "OS Distribuzione"
 MOD_INST = "OS Istanze"
 LENS_NODE = "D:lens"
@@ -631,16 +631,15 @@ def _occlusion(b, sig, srf, isvp, pos, cam, dist, r_item):
 LINE_SEGMENTS = 5
 
 
-def _wind_field(b, pos):
-    """Inclinazione da vento (vettore orizzontale, in radianti) per ogni punto.
+def _wind_tilt(b, t, x, rw):
+    """Inclinazione da vento (vettore orizzontale, in radianti) al tempo ``t`` per un
+    oggetto a distanza ``x`` lungo la direzione del vento, con valore casuale ``rw``.
 
     Solo seni, niente rumore: un'onda che viaggia nel verso del vento, un
     inviluppo piu' lento per le raffiche e un'oscillazione laterale veloce con
-    fase casuale per oggetto.
+    fase casuale per oggetto. La stessa formula muove gli alberi e decide quando
+    e come si staccano le foglie (core.leaf_release la replica in numpy).
     """
-    t = sout(b.new('GeometryNodeInputSceneTime'), "Seconds")
-    x = b.vmath('DOT_PRODUCT', pos, b.pv("w_dir"))
-    rw = b.rand_float("seed_wind")
     ph = b.math('SUBTRACT', b.math('MULTIPLY_ADD', t, b.pf("w_om"), b.math('MULTIPLY', rw, b.pf("w_jit"))),
                 b.math('MULTIPLY', x, b.pf("w_k")))
     ph2 = b.math('SUBTRACT', b.math('MULTIPLY', t, b.pf("w_om2")), b.math('MULTIPLY', x, b.pf("w_k2")))
@@ -650,6 +649,28 @@ def _wind_field(b, pos):
     cross = b.math('MULTIPLY', b.math('SINE', ph3), b.pf("w_c"))
     tilt = b.vmath('ADD', b.vmath('SCALE', b.pv("w_dir"), scale=along), b.vmath('SCALE', b.pv("w_perp"), scale=cross))
     return b.vmath('SCALE', tilt, scale=b.math('MULTIPLY_ADD', rw, 0.4, 0.8))
+
+
+def _wind_field(b, pos, rw):
+    """Inclinazione da vento di ogni punto al tempo della scena."""
+    t = sout(b.new('GeometryNodeInputSceneTime'), "Seconds")
+    return _wind_tilt(b, t, b.vmath('DOT_PRODUCT', pos, b.pv("w_dir")), rw)
+
+
+def _tilt_rotate(b, v, tilt):
+    """Ruota ``v`` come l'albero inclinato da ``tilt`` (attorno alla base, verso tilt)."""
+    tx, ty, _ = b.separate_xyz(tilt)
+    axis = b.new('ShaderNodeCombineXYZ')
+    b.feed(axis, "X", b.math('MULTIPLY', ty, -1.0))
+    b.feed(axis, "Y", tx)
+    b.feed(axis, "Z", 1e-6)
+    aa = b.new('FunctionNodeAxisAngleToRotation')
+    b.feed(aa, "Axis", axis.outputs[0])
+    b.feed(aa, "Angle", b.vmath('LENGTH', tilt))
+    rv = b.new('FunctionNodeRotateVector')
+    b.feed(rv, "Vector", v)
+    b.feed(rv, "Rotation", aa.outputs[0])
+    return rv.outputs[0]
 
 
 def _wind_lines(b, sub, line, rot, s, lineh, wr):
@@ -704,6 +725,10 @@ LEAF_FADE_OUT = 0.6
 LEAF_COLORS = 6
 # spostamento dei valori casuali a ogni ciclo di vita (frazioni irrazionali)
 LEAF_CYCLE_SHIFT = (0.6180339887, 0.4142135624, 0.7320508076)
+# passo (s) delle differenze finite sull'oscillazione dell'albero alla nascita di una foglia
+LEAF_DT = 0.03
+# esponente della curva di distacco: piu' alto = picchi piu' netti
+LEAF_PEAK_EXP = 2.0
 
 
 def _item_field(b, r_item, n_items, key):
@@ -715,17 +740,48 @@ def _item_field(b, r_item, n_items, key):
     return v
 
 
-def _falling_leaves(b, sig, emit, r_item, rs, sbd):
-    """Foglie in volo, senza simulazione.
+def _leaf_birth(b, parts, start, cyc):
+    """Superficie animata (layer agganciato): gli alberi si muovono con il terreno e una
+    foglia calcolata solo dal tempo li seguirebbe anche dopo essersi staccata. Una
+    Simulation Zone conserva il punto di partenza di ogni foglia, preso alla sua nascita
+    (cambio di ciclo); il resto del moto resta analitico. Senza cache (primo frame, salto)
+    la partenza e' la posizione attuale dell'albero."""
+    si = b.new('GeometryNodeSimulationInput')
+    so = b.new('GeometryNodeSimulationOutput')
+    si.pair_with_output(so)
+    b.feed(si, "Geometry", b.store(parts, "os_lf_cyc", 'FLOAT', -1.0))
+    old = b.named_attr("os_lf_cyc", 'FLOAT')[0]
+    sp = b.new('GeometryNodeSetPosition')
+    b.feed(sp, "Geometry", sout(si, "Geometry"))
+    b.feed(sp, "Selection", b.compare('NOT_EQUAL', cyc, old))
+    b.feed(sp, "Position", start)
+    b.feed(so, "Geometry", b.store(sp.outputs[0], "os_lf_cyc", 'FLOAT', cyc))
+    return sout(so, "Geometry"), b.position()
 
-    ``lf_n`` particelle fisse; ognuna rinasce ogni ``lf_life`` secondi con uno
-    sfasamento proprio. A ogni ciclo i valori casuali scorrono di una frazione
-    irrazionale: nuova chioma di partenza, nuova traiettoria. La posizione e'
-    funzione del solo tempo (deriva nel verso del vento + caduta + ondeggiamento),
-    quindi ogni frame si calcola da solo e lo scrubbing funziona.
-    Gli emettitori sono i punti dello scatter (tutti, prima del culling: la
-    scelta casuale non cambia se la camera si muove), all'altezza della chioma
-    dell'oggetto che vi e' istanziato, scalata come l'istanza.
+
+def _falling_leaves(b, sig, emit, r_item, rs, sbd, rw_wind):
+    """Foglie che si staccano dalle chiome mosse dal vento, senza simulazione.
+
+    Emettitori: un segmento verticale per albero (oggetti con "Emette foglie"), dentro la
+    chioma: da ``lf_lo`` a ``lf_hi`` sopra la base, scalato come l'istanza; lo spessore
+    allarga la partenza verso il bordo della chioma. Sono i punti dello scatter prima del
+    culling: la scelta casuale non cambia se la camera si muove.
+
+    ``lf_n`` particelle fisse; ognuna rinasce ogni ``lf_life`` secondi con uno sfasamento
+    proprio e a ogni ciclo i valori casuali scorrono di una frazione irrazionale. Alla
+    nascita (tempo tb) si valuta l'oscillazione del suo albero con la stessa formula che
+    lo inclina (``_wind_tilt``) a tb-dt, tb, tb+dt:
+
+    - distacco: la foglia nasce davvero solo con probabilita' legata alla frenata della
+      chioma (accelerazione opposta alla velocita', di piu' se si muove sottovento),
+      normalizzata da core.leaf_release: picchi di emissione alla fine delle oscillazioni
+      e al calo delle raffiche, che scorrono sul campo con l'onda del vento;
+    - partenza: il punto del segmento ruotato come l'albero in quell'istante;
+    - velocita' iniziale: quella del ramo (velocita' angolare x braccio), che si smorza
+      in ``lf_tau`` secondi verso la deriva del vento + la caduta (resistenza lineare,
+      posizione in forma chiusa). Ogni frame si calcola da solo.
+
+    Le foglie non nate o a terra restano con dimensione 0 (vertici costanti).
     """
     n = sig["items"]
     s = b.math('MULTIPLY', b.math('MULTIPLY_ADD', rs, _item_field(b, r_item, n, "srange"),
@@ -739,12 +795,11 @@ def _falling_leaves(b, sig, emit, r_item, rs, sbd):
     b.feed(a, "Y", b.math('MULTIPLY', _item_field(b, r_item, n, "lf_r"), s))
     b.feed(a, "Z", pz)
     em = b.store(em, "os_lf_a", 'FLOAT_VECTOR', a.outputs[0])
-    lift = b.new('ShaderNodeCombineXYZ')
-    b.feed(lift, "Z", b.math('MULTIPLY', lo, s))
-    sp = b.new('GeometryNodeSetPosition')
-    b.feed(sp, "Geometry", em)
-    b.feed(sp, "Offset", lift.outputs[0])
-    em = sp.outputs[0]
+    w = b.new('ShaderNodeCombineXYZ')
+    b.feed(w, "X", rw_wind)
+    b.feed(w, "Y", b.math('MAXIMUM', _item_field(b, r_item, n, "wresp"), 0.0))
+    b.feed(w, "Z", b.math('MULTIPLY', lo, s))
+    em = b.store(em, "os_lf_w", 'FLOAT_VECTOR', w.outputs[0])
     ds = b.new('GeometryNodeAttributeDomainSize')
     ds.component = 'MESH'
     b.feed(ds, "Geometry", em)
@@ -764,7 +819,7 @@ def _falling_leaves(b, sig, emit, r_item, rs, sbd):
     def rv(key, mn=(0.0, 0.0, 0.0), mx=(1.0, 1.0, 1.0)):
         return b.separate_xyz(b.vmath('FRACTION', b.vmath('ADD', b.rand_vec(key, mn, mx), shift)))
 
-    ra, rb, rc = rv("seed_lfa"), rv("seed_lfb"), rv("seed_lfc")
+    ra, rb, rc, rd = rv("seed_lfa"), rv("seed_lfb"), rv("seed_lfc"), rv("seed_lfd")
 
     def sample(field, dtype):
         si = b.new('GeometryNodeSampleIndex')
@@ -777,34 +832,75 @@ def _falling_leaves(b, sig, emit, r_item, rs, sbd):
         return sout(si, "Value")
 
     ea = b.separate_xyz(sample(b.named_attr("os_lf_a", 'FLOAT_VECTOR')[0], 'FLOAT_VECTOR'))
-    parts = b.store(parts, "os_lf_g", 'FLOAT', ea[2])
+    ew = b.separate_xyz(sample(b.named_attr("os_lf_w", 'FLOAT_VECTOR')[0], 'FLOAT_VECTOR'))
+    base = sample(b.position(), 'FLOAT_VECTOR')
 
-    # partenza: punto a caso nel cilindro della chioma
+    # punto del segmento (a riposo, relativo alla base dell'albero)
     ang = b.math('MULTIPLY', ra[2], 2.0 * math.pi)
-    rad = b.math('MULTIPLY', b.math('SQRT', rb[0]), ea[1])
+    rad = b.math('MULTIPLY', b.math('MULTIPLY', b.math('SQRT', rb[0]), ea[1]), b.pf("lf_thick"))
     p0 = b.new('ShaderNodeCombineXYZ')
     b.feed(p0, "X", b.math('MULTIPLY', b.math('COSINE', ang), rad))
     b.feed(p0, "Y", b.math('MULTIPLY', b.math('SINE', ang), rad))
-    b.feed(p0, "Z", b.math('MULTIPLY', ra[1], ea[0]))
-    start = b.vmath('ADD', sample(b.position(), 'FLOAT_VECTOR'), p0.outputs[0])
+    b.feed(p0, "Z", b.math('MULTIPLY_ADD', ra[1], ea[0], ew[2]))
 
+    # oscillazione dell'albero alla nascita
+    tb = b.math('SUBTRACT', t, age)
+    xw = b.vmath('DOT_PRODUCT', base, b.pv("w_dir"))
+
+    def tilt_at(dt):
+        return b.vmath('SCALE', _wind_tilt(b, b.math('ADD', tb, dt), xw, ew[0]), scale=ew[1])
+
+    th_m, th0, th_p = tilt_at(-LEAF_DT), tilt_at(0.0), tilt_at(LEAF_DT)
+    om = b.vmath('SCALE', b.vmath('SUBTRACT', th_p, th_m), scale=0.5 / LEAF_DT)
+    al = b.vmath('SCALE', b.vmath('SUBTRACT', b.vmath('ADD', th_p, th_m), b.vmath('SCALE', th0, scale=2.0)),
+                 scale=1.0 / (LEAF_DT * LEAF_DT))
+    arm = _tilt_rotate(b, p0.outputs[0], th0)
+    start = b.vmath('ADD', base, arm)
+    if sig.get("follow"):
+        parts, start = _leaf_birth(b, parts, start, cyc)
+    parts = b.store(parts, "os_lf_g", 'FLOAT', ea[2])
+
+    # velocita' del ramo: velocita' angolare (asse orizzontale) x braccio
+    omx, omy, _ = b.separate_xyz(om)
+    oav = b.new('ShaderNodeCombineXYZ')
+    b.feed(oav, "X", b.math('MULTIPLY', omy, -1.0))
+    b.feed(oav, "Y", omx)
+    v0 = b.vmath('CROSS_PRODUCT', oav.outputs[0], arm)
+
+    # distacco: frenata della chioma (per unita' di risposta al vento), sottovento di piu'
+    wn = b.math('MAXIMUM', b.vmath('LENGTH', om), 1e-6)
+    brake = b.math('MAXIMUM', b.math('DIVIDE', b.vmath('DOT_PRODUCT', al, om), b.math('MULTIPLY', wn, -1.0)), 0.0)
+    dec = b.math('DIVIDE', brake, b.math('MAXIMUM', ew[1], 1e-3))
+    down = b.math('MULTIPLY_ADD', b.math('DIVIDE', b.vmath('DOT_PRODUCT', om, b.pv("w_dir")), wn), 0.5, 0.5)
+    shape = b.math('POWER', b.math('MINIMUM', b.math('MULTIPLY', b.math('MULTIPLY', dec, down), b.pf("lf_decinv")),
+                                   1.0), LEAF_PEAK_EXP)
+    pk = b.math('MULTIPLY_ADD', b.math('SUBTRACT', shape, 1.0), b.pf("lf_sync"), 1.0)
+    unborn = b.compare('GREATER_EQUAL', rd[0], pk)
+
+    # moto: dalla velocita' del ramo a quella di regime (deriva + caduta) in tau secondi
     ch = b.pf("lf_chaos")
     vw = b.pf("lf_vw")
     drift = b.math('MULTIPLY', vw, b.math('MULTIPLY_ADD', ch, b.math('SUBTRACT', rb[1], 0.5), 1.0))
     lat = b.math('MULTIPLY', b.math('MULTIPLY', vw, b.math('MULTIPLY', ch, 0.6)),
                  b.math('MULTIPLY_ADD', rb[2], 2.0, -1.0))
-    fall = b.math('MULTIPLY', b.pf("lf_fall"),
-                  b.math('MULTIPLY_ADD', b.math('MULTIPLY', ch, 0.5), b.math('SUBTRACT', rc[0], 0.5), 1.0))
+    fk = b.math('MULTIPLY_ADD', b.math('MULTIPLY', ch, 0.5), b.math('SUBTRACT', rc[0], 0.5), 1.0)
+    vterm = b.vmath('ADD', b.vmath('ADD', b.vmath('SCALE', b.pv("w_dir"), scale=drift),
+                                   b.vmath('SCALE', b.pv("w_perp"), scale=lat)),
+                    b.vmath('SCALE', b.pv("lf_fall"), scale=fk))
+    tau = b.pf("lf_tau")
+    relax = b.math('MULTIPLY', tau, b.math('SUBTRACT', 1.0, b.math('EXPONENT', b.math('DIVIDE', b.math(
+        'MULTIPLY', age, -1.0), tau))))
     amp = b.math('MULTIPLY_ADD', ch, 0.6, 0.1)
     ws = b.math('MULTIPLY', b.math('MULTIPLY_ADD', rc[1], 0.7, 0.5), 2.0 * math.pi)
     ph = b.math('MULTIPLY_ADD', ws, age, b.math('MULTIPLY', rc[1], 40.0))
     sway = b.math('MULTIPLY', b.math('SINE', ph), amp)
     bob = b.math('MULTIPLY', b.math('COSINE', b.math('MULTIPLY', ph, 1.3)), b.math('MULTIPLY', amp, 0.3))
-    along = b.vmath('SCALE', b.pv("w_dir"), scale=b.math('MULTIPLY', drift, age))
-    side = b.vmath('SCALE', b.pv("w_perp"), scale=b.math('MULTIPLY_ADD', lat, age, sway))
-    vz = b.new('ShaderNodeCombineXYZ')
-    b.feed(vz, "Z", b.math('SUBTRACT', bob, b.math('MULTIPLY', fall, age)))
-    pos = b.vmath('ADD', b.vmath('ADD', start, along), b.vmath('ADD', side, vz.outputs[0]))
+    wob = b.new('ShaderNodeCombineXYZ')
+    b.feed(wob, "Z", bob)
+    wobble = b.vmath('ADD', b.vmath('SCALE', b.pv("w_perp"), scale=sway), wob.outputs[0])
+    flight = b.vmath('ADD', b.vmath('SCALE', vterm, scale=age),
+                     b.vmath('SCALE', b.vmath('SUBTRACT', v0, vterm), scale=relax))
+    pos = b.vmath('ADD', b.vmath('ADD', start, flight), wobble)
     spp = b.new('GeometryNodeSetPosition')
     b.feed(spp, "Geometry", parts)
     b.feed(spp, "Position", pos)
@@ -820,8 +916,8 @@ def _falling_leaves(b, sig, emit, r_item, rs, sbd):
     # le foglie a terra (o senza emettitori) restano con dimensione 0 invece di essere
     # eliminate: con un numero di vertici costante Cycles aggiorna solo le posizioni,
     # se cambia ricarica tutta la geometria della scena (secondi per frame)
-    dead = b.boolean('OR', b.compare('LESS_THAN', b.separate_xyz(b.position())[2], ea[2]),
-                     b.compare('LESS_THAN', cnt, 0.5))
+    dead = b.boolean('OR', b.boolean('OR', b.compare('LESS_THAN', b.separate_xyz(b.position())[2], ea[2]),
+                                     b.compare('LESS_THAN', cnt, 0.5)), unborn)
     size = b.switch('FLOAT', dead, size, 0.0)
     parts = b.store(parts, "os_lf_s", 'FLOAT', size)
     spin = b.vmath('SCALE', b.rand_vec("seed_lfspin", (-3.0, -3.0, -3.0), (3.0, 3.0, 3.0)),
@@ -1009,8 +1105,10 @@ def build_inst(tree, P, sig):
     pts = b.store(pts, "os_lod", 'INT', lodsel)
     # oltre questa distanza gli oggetti con billboard usano il billboard
     pts = b.store(pts, "os_bb", 'BOOLEAN', b.compare('GREATER_THAN', dd, b.pf("bb_dist")))
+    # stesso valore casuale (legato all'id del punto) per l'albero e per le sue foglie
+    rw_wind = b.rand_float("seed_wind") if sig.get("wind") else None
     if sig.get("wind"):
-        pts = b.store(pts, "os_w", 'FLOAT_VECTOR', _wind_field(b, pos))
+        pts = b.store(pts, "os_w", 'FLOAT_VECTOR', _wind_field(b, pos, rw_wind))
 
     # --- campi condivisi
     mval, mex = b.named_attr("os_mask", 'FLOAT')
@@ -1216,12 +1314,15 @@ def build_inst(tree, P, sig):
         item_out.append(out)
 
     inst = b.join(item_out) if item_out else b.join([])
+    show_pts = b.boolean('AND', isvp, b.pb("vp_points"))
     if sig.get("leaves"):
-        inst = b.join([inst, _falling_leaves(b, sig, geo_in, r_item, rs, sbd)])
+        # solo foglie (viewport): lo Switch e' pigro, gli oggetti non vengono calcolati
+        solo = b.boolean('AND', isvp, b.pb("lf_solo"))
+        inst = b.join([b.switch('GEOMETRY', solo, inst, None), _falling_leaves(b, sig, geo_in, r_item, rs, sbd, rw_wind)])
+        show_pts = b.boolean('AND', show_pts, b.boolean('NOT', solo))
     m2p = b.new('GeometryNodeMeshToPoints')
     b.feed(m2p, "Mesh", pts)
     b.feed(m2p, "Radius", 0.06)
-    show_pts = b.boolean('AND', isvp, b.pb("vp_points"))
     b.finish(b.switch('GEOMETRY', show_pts, inst, m2p.outputs[0]))
 
 

@@ -13,6 +13,7 @@ from . import nodes_builder as NB
 from .props import SOURCE_TYPES
 
 SCATTER_COLLECTION = "OS Scatter"
+SCATTER_MARK = "os_scatter"
 LIBRARY_COLLECTION = "OS LOD Library"
 PREVIEW_MATERIAL = "OS Density Preview"
 BIG = 1.0e9
@@ -409,21 +410,8 @@ def inst_params(obj, L, scene):
         P["occ_margin"] = float(L.occlusion_margin)
         P["occ_near"] = float(L.near_keep)
     if sig["wind"]:
-        a = float(L.wind_direction)
-        tau = 2.0 * math.pi
-        s, lean = float(L.wind_strength), float(L.wind_lean)
-        om = tau * float(L.wind_frequency)
-        kw = tau / max(float(L.wind_wavelength), 1e-3)
-        g = float(L.wind_gust)
-        P.update({
-            "seed_wind": seed + 41,
-            "w_dir": (math.cos(a), math.sin(a), 0.0), "w_perp": (-math.sin(a), math.cos(a), 0.0),
-            "w_om": om, "w_k": kw, "w_jit": tau * float(L.wind_variation),
-            # raffiche: inviluppo piu' lento e piu' largo che scorre nel verso del vento
-            "w_om2": om * 0.31, "w_k2": kw * 0.37, "w_gh": g * 0.5, "w_g1": 1.0 - g * 0.5,
-            "w_a": s * (1.0 - lean), "w_b": s * lean,
-            "w_om3": om * 2.7, "w_c": s * float(L.wind_turbulence),
-        })
+        P["seed_wind"] = seed + 41
+        P.update(wind_consts(L))
     if sig["flut"] > 1:
         P["seed_flut"] = seed + 43
     if sig["leaves"]:
@@ -491,7 +479,8 @@ def inst_params(obj, L, scene):
             # altezza massima dell'istanza (per eccesso): punto di controllo in cima
             P[k + "occh"] = float(max(src.dimensions) * smax * (1.0 + j)) if src is not None else 0.0
         if sig["leaves"]:
-            lo, hi, rad = crown_span(it, P[k + "lod3"], P[k + "lod3_xf"]) if src is not None else (0.0, 0.0, 0.0)
+            emits = src is not None and it.leaves_emit
+            lo, hi, rad = crown_span(it, P[k + "lod3"], P[k + "lod3_xf"]) if emits else (0.0, 0.0, 0.0)
             P[k + "lf_lo"], P[k + "lf_hi"], P[k + "lf_r"] = lo, hi, rad
         if sig["flut"]:
             _flutter_item(obj, L, scene, it, k, P, sig["flut"], flut_skip)
@@ -578,26 +567,56 @@ def collection_scenes(col):
     return [s for s in bpy.data.scenes if col in s.collection.children_recursive]
 
 
+def _own_collection(c, scene):
+    try:
+        return c is not None and collection_scenes(c) == [scene]
+    except ReferenceError:
+        return False
+
+
+def migrate_scatter_pointer(scene):
+    """Fino alla 1.9 la collezione dei layer era un puntatore nelle proprieta' della
+    scena: Blender valuta a ogni frame tutto cio' che un puntatore ID raggiunge, anche
+    gli oggetti disattivati in viewport. Si marca la collezione e si azzera il puntatore."""
+    S = scene.os_settings
+    old = S.scatter_collection
+    if old is None:
+        return False
+    if _own_collection(old, scene):
+        old[SCATTER_MARK] = True
+    S.scatter_collection = None
+    return True
+
+
+def rebuild_relations():
+    """Forza la ricostruzione delle relazioni del depsgraph (togliere un puntatore da una
+    proprieta' non lo fa): collegare e scollegare una collezione vuota la richiede."""
+    sc = bpy.context.scene
+    if sc is None:
+        return
+    tmp = bpy.data.collections.new("OS tmp")
+    try:
+        sc.collection.children.link(tmp)
+        sc.collection.children.unlink(tmp)
+    finally:
+        bpy.data.collections.remove(tmp)
+
+
 def scatter_collection(scene):
     """Collezione dei layer di QUESTA scena. Mai condivisa tra scene: una
-    collezione collegata a piu' scene porterebbe gli scatter di una nelle altre."""
-    S = scene.os_settings
-
-    def own(c):
-        try:
-            return c is not None and collection_scenes(c) == [scene]
-        except ReferenceError:
-            return False
-
-    if own(S.scatter_collection):
-        return S.scatter_collection
+    collezione collegata a piu' scene porterebbe gli scatter di una nelle altre.
+    Riconosciuta da un marcatore sulla collezione (non da un puntatore, vedi sopra)."""
+    migrate_scatter_pointer(scene)
+    for c in scene.collection.children_recursive:
+        if c.get(SCATTER_MARK) and _own_collection(c, scene):
+            return c
     legacy = bpy.data.collections.get(SCATTER_COLLECTION)
-    if own(legacy):
-        S.scatter_collection = legacy
+    if _own_collection(legacy, scene):
+        legacy[SCATTER_MARK] = True
         return legacy
     col = bpy.data.collections.new("%s [%s]" % (SCATTER_COLLECTION, scene.name))
     scene.collection.children.link(col)
-    S.scatter_collection = col
+    col[SCATTER_MARK] = True
     return col
 
 
@@ -1065,13 +1084,99 @@ def crown_span(it, low_obj, xf):
     return res
 
 
+def wind_consts(L):
+    """Costanti della formula del vento (nodes_builder._wind_tilt)."""
+    a = float(L.wind_direction)
+    tau = 2.0 * math.pi
+    s, lean = float(L.wind_strength), float(L.wind_lean)
+    om = tau * float(L.wind_frequency)
+    kw = tau / max(float(L.wind_wavelength), 1e-3)
+    g = float(L.wind_gust)
+    return {
+        "w_dir": (math.cos(a), math.sin(a), 0.0), "w_perp": (-math.sin(a), math.cos(a), 0.0),
+        "w_om": om, "w_k": kw, "w_jit": tau * float(L.wind_variation),
+        # raffiche: inviluppo piu' lento e piu' largo che scorre nel verso del vento
+        "w_om2": om * 0.31, "w_k2": kw * 0.37, "w_gh": g * 0.5, "w_g1": 1.0 - g * 0.5,
+        "w_a": s * (1.0 - lean), "w_b": s * lean,
+        "w_om3": om * 2.7, "w_c": s * float(L.wind_turbulence),
+    }
+
+
+# frazione dei campioni di frenata sopra la quale il distacco e' certo (curva normalizzata)
+LEAF_RELEASE_PCT = 90.0
+_release_cache = {}
+
+
+def leaf_release(W, sync):
+    """Distacco delle foglie: (1/frenata di riferimento, probabilita' media di nascita).
+
+    Replica in numpy la formula del vento dei nodi (_wind_tilt) e la frenata calcolata
+    alla nascita di una foglia (differenze finite di passo LEAF_DT) su molti istanti,
+    posizioni e alberi a caso. La frenata di riferimento e' il percentile
+    LEAF_RELEASE_PCT; la probabilita' media serve a tenere il numero di foglie emesse
+    al secondo uguale a quello richiesto qualunque sia la sincronizzazione.
+    """
+    import numpy as np
+    from . import nodes_builder as NB
+    key = (tuple(round(float(W[k]), 6) for k in ("w_om", "w_k", "w_jit", "w_om2", "w_k2", "w_gh", "w_g1",
+                                                   "w_a", "w_b", "w_om3", "w_c")), round(float(sync), 4))
+    if key in _release_cache:
+        return _release_cache[key]
+    om, k, jit, om2, k2, gh, g1, wa, wb, om3, wc = key[0]
+    rng = np.random.default_rng(7)
+    n = 40000
+    t = rng.uniform(0.0, 600.0, n)
+    x = rng.uniform(-500.0, 500.0, n)
+    rw = rng.uniform(0.0, 1.0, n)
+    sc = rw * 0.4 + 0.8
+
+    def tilt(tt):
+        env = np.sin(tt * om2 - x * k2) * gh + g1
+        along = env * (np.sin(tt * om + rw * jit - x * k) * wa + wb)
+        cross = np.sin(tt * om3 + rw * 45.9) * wc
+        return np.stack((along, cross), 1) * sc[:, None]
+
+    dt = NB.LEAF_DT
+    tm, t0, tp = tilt(t - dt), tilt(t), tilt(t + dt)
+    w = (tp - tm) * (0.5 / dt)
+    acc = (tp + tm - 2.0 * t0) / (dt * dt)
+    wn = np.maximum(np.linalg.norm(w, axis=1), 1e-6)
+    brake = np.maximum(-(acc * w).sum(1) / wn, 0.0)
+    d = brake * (w[:, 0] / wn * 0.5 + 0.5)
+    ref = float(np.percentile(d, LEAF_RELEASE_PCT))
+    if ref < 1e-9:
+        inv, shape = 0.0, np.zeros(n)
+    else:
+        inv = 1.0 / ref
+        shape = np.minimum(d * inv, 1.0) ** NB.LEAF_PEAK_EXP
+    mean = float(np.mean(1.0 + (shape - 1.0) * float(sync)))
+    res = (inv, max(mean, 0.02))
+    if len(_release_cache) > 64:
+        _release_cache.clear()
+    _release_cache[key] = res
+    return res
+
+
+def leaf_budget(L):
+    """(particelle, foglie emesse al secondo davvero, probabilita' media di distacco)."""
+    _inv, mean = leaf_release(wind_consts(L), L.leaves_sync)
+    want = max(L.leaves_rate, 0.0) * L.leaves_lifetime / mean
+    n = int(min(math.ceil(want), LEAF_MAX))
+    life = max(float(L.leaves_lifetime), 0.1)
+    return n, n * mean / life, mean
+
+
 def leaf_params(L, seed):
-    n = int(min(math.ceil(max(L.leaves_rate, 0.0) * L.leaves_lifetime), LEAF_MAX))
+    W = wind_consts(L)
+    inv, _mean = leaf_release(W, L.leaves_sync)
+    n, _rate, _m = leaf_budget(L)
     a = float(L.wind_direction)
     ncol = max(1, min(int(L.leaf_ncol) or 6, 6))
     P = {
         "lf_n": n, "lf_life": max(float(L.leaves_lifetime), 0.1), "lf_size": float(L.leaves_size),
-        "lf_chaos": float(L.leaves_chaos), "lf_fall": float(L.leaves_fall),
+        "lf_sync": float(L.leaves_sync), "lf_decinv": inv, "lf_tau": max(float(L.leaves_inertia), 0.05),
+        "lf_thick": float(L.leaves_spread),
+        "lf_chaos": float(L.leaves_chaos), "lf_fall": tuple(L.leaves_velocity), "lf_solo": bool(L.leaves_solo),
         # deriva orizzontale: ~2.4 m/s a 8 gradi di intensita', ~6 m/s a 24
         "lf_vw": (0.6 + 0.22 * math.degrees(L.wind_strength)) * float(L.leaves_drift),
         "lf_ncol": float(ncol), "lf_mat": leaf_material(),
@@ -1079,8 +1184,9 @@ def leaf_params(L, seed):
     }
     for j in range(6):
         P["lf_c%d" % j] = tuple(getattr(L, "leaf_col%d" % min(j, ncol - 1)))
+    P.update(W)
     for i, key in enumerate(("seed_lfu", "seed_lfa", "seed_lfb", "seed_lfc", "seed_lfs", "seed_lfspin",
-                             "seed_lfrot")):
+                             "seed_lfrot", "seed_lfd")):
         P[key] = seed + 51 + i
     return P
 

@@ -11,10 +11,36 @@ duplicati), nessun dato realizzato, render veloce.
 ## Installazione
 
 1. `Edit > Preferences > Get Extensions > ⌄ > Install from Disk…`
-2. Scegli `dist/organic_scatter-1.5.0.zip`
+2. Scegli `dist/organic_scatter-<versione>.zip`
 3. Vista 3D → sidebar (`N`) → tab **Scatter**
 
 Testato su Blender 5.0 e 5.3 (minimo dichiarato: 4.2).
+
+## Interfaccia
+
+Il pannello ha una **testata fissa**, sempre visibile qualunque scheda sia aperta:
+
+- **elenco dei layer**, con per ogni layer: modalità di visualizzazione (icona),
+  anteprima densità e modifiche in sospeso (se attive), **congelamento**
+  (fiocco: acceso = congelato, spento = libero; un clic congela o sblocca quel
+  layer, anche se non è quello selezionato), visibilità in viewport e in render.
+  A fianco: aggiungi, rimuovi, duplica, aggiorna e *Live* (aggiornamento
+  automatico, play/pausa);
+- **visualizzazione** del layer attivo: Punti, Placeholder, Ibrido, LOD, Linee
+  vento, anteprima densità e menu per applicare una modalità a tutti i layer;
+  sotto, il raggio LOD (solo in Ibrido) e la percentuale di oggetti visibili in
+  viewport;
+- una riga di **riepilogo** (oggetti, area, istanze massime) e, solo quando
+  servono, gli avvisi (manca la superficie, nessun oggetto, limite istanze,
+  nessuna camera, aggancio perso);
+- le **schede**: *Oggetti*, *Distribuzione* (superficie, densità, mappe,
+  congelamento), *LOD* (livelli, placeholder, billboard, assegnazione manuale),
+  *Camera e culling*, *Vento* (vento, fremito chioma, foglie in volo). La scheda
+  attiva mostra il nome, le altre l'icona (nome nel tooltip).
+
+Dentro ogni scheda le sezioni sono pannelli richiudibili; le funzioni opzionali
+(billboard, culling, fremito, foglie) si accendono dalla casella nel titolo
+della loro sezione.
 
 ## Flusso di lavoro
 
@@ -23,8 +49,8 @@ Testato su Blender 5.0 e 5.3 (minimo dichiarato: 4.2).
    placeholder e nasconde la collezione sorgente.
    **Superficie**: un singolo *Oggetto* o una *Collezione* di oggetti mesh che
    insieme formano un'unica superficie (densità, maschere e distanza minima
-   continue tra gli oggetti; l'area è la somma). Si cambia in ogni momento dal
-   riepilogo del layer: selettore Oggetto/Collezione, campo, pulsante
+   continue tra gli oggetti; l'area è la somma). Si cambia in ogni momento dalla
+   scheda *Distribuzione › Superficie*: selettore Oggetto/Collezione, campo, pulsante
    **Usa selezionati** (contagocce): un oggetto selezionato diventa la
    superficie, più oggetti vengono raccolti in una collezione superficie
    (`OS Superficie - …`, con fake user, non collegata alla scena: gli oggetti
@@ -90,7 +116,8 @@ Testato su Blender 5.0 e 5.3 (minimo dichiarato: 4.2).
    vale solo in render; *Anche in viewport* lo applica anche lì, sempre rispetto
    alla camera. La focale è collegata via driver: gli zoom animati funzionano anche
    in render.
-7. **Viewport & Prestazioni**:
+7. **Visualizzazione** (testata del pannello) e **Congelamento** (scheda
+   *Distribuzione*, o il fiocco nell'elenco dei layer):
    - *Punti* – solo punti, per regolare la distribuzione
    - *Placeholder* – tutto low-poly
    - *Ibrido* – LOD reali entro un raggio dalla camera, proxy oltre
@@ -122,7 +149,7 @@ placeholder e billboard.
 - **Raffiche**: zone più calme e più battute che scorrono lentamente sul campo.
 - **Turbolenza**: oscillazione laterale veloce, diversa per ogni oggetto.
 - **Variazione**: sfasamento casuale tra oggetti vicini.
-- **Risposta al vento** (per oggetto, pannello *Oggetti*): 0 = fermo, oltre 1 più
+- **Risposta al vento** (per oggetto, scheda *Oggetti*): 0 = fermo, oltre 1 più
   flessibile. I preset di trasformazione la impostano (rocce 0, alberi 0.6,
   erba 1.2).
 
@@ -159,28 +186,88 @@ Placeholder e billboard non fremono.
 
 ### Foglie in volo
 
-Foglie che si staccano dalle chiome e volano nel verso del vento. Nessuna
-simulazione: ogni foglia è un rombo di 2 triangoli la cui posizione dipende solo
-dal tempo, quindi ogni frame si calcola da solo (scrubbing e render su più
-macchine danno lo stesso risultato). Tutte le foglie formano una sola mesh
+Foglie che si staccano dalle chiome quando il vento le scuote, partono con la
+velocità del ramo e poi si lasciano portare dal vento. Le istanze restano
+istanze: il movimento delle chiome viene ricalcolato per ogni foglia con la
+stessa formula del vento che inclina gli alberi. Nessuna simulazione: ogni
+foglia è un rombo di 2 triangoli la cui posizione dipende solo dal tempo, quindi
+ogni frame si calcola da solo (scrubbing e render su più macchine danno lo
+stesso risultato).
+
+Come si stacca una foglia:
+
+1. **Emettitori**: un segmento verticale per ogni albero, dentro la chioma
+   (dall'altezza a cui inizia a quella a cui finisce, scalato come l'istanza).
+   Emettono solo gli oggetti con **Albero: perde foglie** (scheda Oggetti,
+   attivo di default; il preset di trasformazione *Alberi* lo accende, gli altri
+   lo spengono). Sono i punti dello scatter anche fuori camera.
+2. **Quando**: alla nascita di ogni foglia si guarda come si sta muovendo il suo
+   albero in quell'istante. Se la chioma frena (accelerazione contraria alla
+   velocità: fine di un'oscillazione, calo di una raffica), la foglia si stacca;
+   altrimenti, con *Distacco sulle frenate* a 1, no. Le frenate sottovento
+   contano di più di quelle controvento. Le raffiche viaggiano sul campo, quindi
+   i picchi di emissione scorrono da un albero all'altro con l'onda del vento.
+3. **Da dove e a che velocità**: dal punto del segmento ruotato come l'albero in
+   quel momento, con la velocità di quel punto della chioma (più alta in cima).
+4. **Poi**: la velocità ereditata si smorza in *Inerzia* secondi verso quella di
+   regime (deriva del vento + caduta), come una foglia frenata dall'aria.
+
+Limiti: si usa l'oscillazione rigida dell'albero, non il *Fremito chioma*
+(piccolo e diverso per ogni variante); su terreni animati la foglia non eredita
+la velocità del terreno. Tutte le foglie formano una sola mesh
 (4 vertici per foglia): per Cycles migliaia di istanze separate costerebbero
 decine di secondi per frame, una mesh piccola quasi nulla.
 
-- Gli **emettitori** sono tutti i punti dello scatter (anche quelli fuori camera):
-  ogni foglia parte da un punto a caso della chioma dell'oggetto istanziato lì,
-  scalata come l'istanza. La chioma si stima dalle facce con materiale foglia
-  (altrimenti la parte alta della mesh); gli oggetti con *Risposta al vento* 0
-  non emettono.
-- **Quantità** (foglie al secondo) e **Durata**: in volo ci sono al massimo
-  foglie/s x durata foglie (limite 100.000). Comparsa e scomparsa sono sfumate.
+**Terreno animato** (layer congelato e agganciato, vedi sotto): gli alberi si
+muovono con la superficie, ma una foglia staccata non deve seguirli. In questo
+caso il punto di partenza di ogni foglia viene fissato alla sua nascita da una
+*Simulation Zone* nel modificatore *OS Istanze*; il resto del moto resta
+calcolato. Conseguenze:
+
+- il risultato è corretto riproducendo la timeline o renderizzando l'animazione
+  in sequenza (il render usa la cache della viewport e prosegue da lì);
+- su un frame isolato senza cache (salto in avanti, un singolo frame su una render
+  farm) le foglie nate prima partono dalla posizione attuale degli alberi: per le
+  render farm fai il *Bake* della simulazione nel modificatore *OS Istanze*;
+- la cache occupa circa 20 byte per foglia per frame (48.000 foglie, 500 frame:
+  circa 500 MB di RAM).
+
+Su superfici ferme la Simulation Zone non viene creata.
+
+- La **chioma** (altezza del segmento e raggio) si stima dalle facce con
+  materiale foglia (altrimenti la parte alta della mesh). Gli oggetti con
+  *Risposta al vento* 0 restano fermi e con *Distacco sulle frenate* a 1 non
+  perdono foglie.
+- **Quantità** (foglie al secondo, in media) e **Durata**: il numero di
+  particelle è foglie/s x durata diviso la probabilità media di distacco
+  (calcolata dalle impostazioni del vento), con un limite di 100.000: il pannello
+  mostra particelle e foglie/s effettive e avvisa se il limite le riduce.
+  Comparsa e scomparsa sono sfumate.
+- **Distacco sulle frenate**: 0 = ritmo costante, 1 = solo sulle frenate
+  (default 0.8). La quantità media non cambia, cambia come è distribuita nel tempo.
+- **Inerzia** (secondi, default 0.8): quanto a lungo la foglia conserva la
+  velocità del ramo. Valori alti la lanciano più lontano dalla chioma.
+- **Spessore emettitori**: 0 = partenza sull'asse del tronco, 1 = fino al bordo
+  della chioma (default 0.5).
 - **Dimensione**: lunghezza della foglia (±30% a caso).
 - **Caoticità**: varietà di velocità, deriva laterale, ondeggiamento e rotazione.
 - **Trascinamento**: moltiplica la velocità nel verso del vento (che cresce con
-  l'*Intensità*). **Caduta**: velocità verso il basso. Le foglie spariscono
-  quando scendono sotto la quota del loro emettitore.
+  l'*Intensità*).
+- **Caduta** (X, Y, Z in m/s): velocità costante che si somma alla deriva del
+  vento, variata dalla *Caoticità*. Z negativa = scende (default 0, 0, -0.9);
+  X/Y danno una spinta orizzontale fissa, indipendente dalla direzione del vento.
+  Le foglie spariscono quando scendono sotto la quota del loro emettitore.
 - **Colori**: alla prima attivazione vengono campionati dalle texture colore dei
   materiali foglia (k-means, colori in proporzione all'area); il contagocce li
   ricampiona. Il materiale *OS Leaf* legge il colore per foglia.
+- **Solo foglie in viewport**: nasconde gli oggetti del layer (anche nella
+  modalità *Punti*) e mostra solo le foglie; il render non cambia. Gli oggetti
+  nascosti non vengono calcolati, quindi la viewport è anche più leggera.
+
+Le foglie sono visibili in viewport in tutte le modalità di visualizzazione
+tranne *Punti* (lì solo con *Solo foglie in viewport*): avvia la riproduzione
+per vederle muoversi. Sono piccole (8 cm di default): da lontano conviene
+attivare *Solo foglie*, oppure alzare temporaneamente la *Dimensione*.
 
 ## Billboard
 
@@ -270,10 +357,16 @@ densità): il pulsante ↺ ripristina il preset dopo eventuali modifiche.
 ## Come funziona
 
 Ogni layer è un oggetto nella collezione di scatter **della propria scena**
-(`OS Scatter [<scena>]`, registrata nelle impostazioni della scena): le scene non
-condividono mai la collezione, quindi gli scatter di una scena non compaiono nelle
-altre e ogni scena ha la sua lista di layer. Nei file creati prima, la
+(`OS Scatter [<scena>]`, riconosciuta da un marcatore sulla collezione): le scene
+non condividono mai la collezione, quindi gli scatter di una scena non compaiono
+nelle altre e ogni scena ha la sua lista di layer. Nei file creati prima, la
 collezione `OS Scatter` viene riusata se appartiene a una sola scena.
+
+Un layer disattivato in viewport (icona monitor) o in una collezione esclusa non
+viene calcolato e non rallenta il playback. Fino alla 1.9.0 la collezione era un
+puntatore nelle impostazioni della scena e Blender valutava a ogni frame tutti i
+layer che conteneva, anche quelli disattivati: all'apertura dei file il puntatore
+viene rimosso.
 
 Con una superficie a collezione, ogni oggetto riceve un indice (`os_src`):
 le posizioni di riposo sono nello spazio locale di ciascun oggetto, quindi

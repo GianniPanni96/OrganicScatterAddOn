@@ -116,6 +116,15 @@ def run():
     core.unfreeze(bpy.context, obj)
     check(not obj.os_layer.frozen and not obj.os_layer.anchored and len(instances(obj)) > 0, "sblocca")
 
+    # icona nell'elenco dei layer: congela/sblocca un layer anche se non e' quello attivo
+    S = sc.os_settings
+    other = core.create_layer(bpy.context, terrain, bpy.data.collections["Assets"])
+    S.layer_index = [r.obj for r in S.layer_refs].index(other)
+    bpy.ops.oscatter.freeze(layer=obj.name)
+    check(obj.os_layer.frozen and not other.os_layer.frozen, "icona elenco: congela un layer non attivo")
+    bpy.ops.oscatter.freeze(layer=obj.name)
+    check(not obj.os_layer.frozen, "icona elenco: lo sblocca")
+
     print("\n==== %s (%d errori)" % ("SUCCESSO" if not FAIL else "ERRORI", len(FAIL)))
     for f in FAIL:
         print("   -", f)

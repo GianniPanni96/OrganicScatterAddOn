@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "organic_scatter"
-version = "1.8.0"
+version = "2.0.0"
 name = "Organic Scatter"
 tagline = "Scatter naturale con LOD per camera e placeholder low-poly"
 maintainer = "Organic Scatter"
